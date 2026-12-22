@@ -1,0 +1,997 @@
+package com.anibox.core.player
+
+import android.content.Context
+import android.system.Os
+import android.util.Log
+import android.view.Surface
+import com.anibox.core.model.MpvMediaStats
+import com.anibox.core.model.MpvTrack
+import com.anibox.core.model.PlaybackRequest
+import com.anibox.core.model.ShaderPreset
+import com.anibox.core.model.VideoAspectMode
+import dev.jdtech.mpv.MPVLib
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import java.io.File
+import java.util.concurrent.atomic.AtomicLong
+
+data class PlayerUiState(
+    val isReady: Boolean = false,
+    val isLoading: Boolean = false,
+    val isBuffering: Boolean = false,
+    val isPlaying: Boolean = false,
+    val eofReached: Boolean = false,
+    val positionSec: Double = 0.0,
+    val durationSec: Double = 0.0,
+    val speed: Double = 1.0,
+    val aspectMode: VideoAspectMode = VideoAspectMode.FIT,
+    val audioTracks: List<MpvTrack> = emptyList(),
+    val subtitleTracks: List<MpvTrack> = emptyList(),
+    val currentAid: Int = -1,
+    val currentSid: Int = -1,
+    val subtitleScale: Float = 1.18f,
+    val backend: MpvRenderBackend = MpvRenderBackend.OPENGL,
+    val shaderPreset: ShaderPreset = ShaderPreset.OFF,
+    val hwdecCurrent: String = "",
+    val debandEnabled: Boolean = false,
+    val toneMapping: String = "auto",
+    val brightness: Int = 0,
+    val contrast: Int = 0,
+    val saturation: Int = 0,
+    val gamma: Int = 0,
+    val videoWidth: Int = 0,
+    val videoHeight: Int = 0,
+    val isDolbyVision: Boolean = false,
+    val lastLog: String = "",
+    val error: String? = null,
+) {
+    val isPortraitVideo: Boolean
+        get() = videoWidth > 0 && videoHeight > 0 && videoHeight > videoWidth
+}
+
+/**
+ * libmpv 1.0.0 播放器核心控制器（含完整 fontconfig / libass 字幕后端、精准断点续播、音轨/字幕切换与 Anime4K）。
+ */
+class MpvPlayerController(
+    context: Context,
+    private val isTv: Boolean = false,
+) {
+    private val appContext = context.applicationContext
+    private val shaderDir: File = ShaderInstaller.ensureInstalled(appContext)
+    private val fontInfo = SubtitleFontProvider.ensureFontReady(appContext)
+    val subtitleFontFamily: String get() = fontInfo.fontFamily
+
+    private var mpv: MPVLib? = null
+    private var currentSurface: Surface? = null
+    @Volatile
+    private var lastSurfaceWidth: Int = 0
+    @Volatile
+    private var lastSurfaceHeight: Int = 0
+    private var pendingRequest: PlaybackRequest? = null
+    @Volatile
+    private var currentRequest: PlaybackRequest? = null
+    @Volatile
+    private var tlsRetryAttempted: Boolean = false
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var pendingRetryRunnable: Runnable? = null
+    @Volatile
+    private var pendingResumeSec: Double = 0.0
+    @Volatile
+    private var loadedCurrentFile: Boolean = false
+    @Volatile
+    private var stopRequested: Boolean = false
+    @Volatile
+    private var playerActive: Boolean = false
+    @Volatile
+    private var pausedWaitingSurface: Boolean = false
+    private val playbackGen = AtomicLong(0L)
+    @Volatile
+    private var preferredHwdec: String = "mediacodec-copy"
+    @Volatile
+    private var preferredSubtitleScale: Float = 1.18f
+    @Volatile
+    private var lastAddedExternalSid: Int = -1
+    @Volatile
+    private var autoSoftForColorSpace: Boolean = false
+    @Volatile
+    private var userLockedHwdecForCurrentFile: Boolean = false
+    @Volatile
+    private var currentRequestHintsDv: Boolean = false
+    @Volatile
+    private var currentRequestHintsHdr: Boolean = false
+    @Volatile
+    private var awaitingNewStartFile: Boolean = false
+
+    fun currentGeneration(): Long = playbackGen.get()
+
+    private val _state = MutableStateFlow(
+        PlayerUiState(
+            backend = MpvRenderBackend.detectPreferred(appContext),
+            shaderPreset = ShaderPreset.OFF,
+        )
+    )
+    val state: StateFlow<PlayerUiState> = _state.asStateFlow()
+
+    private val eventObserver = object : MPVLib.EventObserver {
+        override fun event(eventId: Int) {
+            when (eventId) {
+                MPVLib.MpvEvent.MPV_EVENT_START_FILE -> {
+                    awaitingNewStartFile = false
+                }
+
+                MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
+                    awaitingNewStartFile = false
+                    if (!playerActive && currentSurface == null) {
+                        // 仅在播放器已显式退出且无 Surface 时才拦截停止，避免新进播时 Surface 尚未回调就误杀新视频
+                        stop()
+                        return
+                    }
+                    loadedCurrentFile = true
+                    val resumeTarget = pendingResumeSec
+                    pendingResumeSec = 0.0
+                    if (resumeTarget > 0.5) {
+                        val currentPos = runCatching { mpv?.getPropertyDouble("time-pos") }.getOrNull() ?: 0.0
+                        if (kotlin.math.abs(currentPos - resumeTarget) > 2.0) {
+                            runCatching {
+                                mpv?.command(arrayOf("seek", resumeTarget.toString(), "absolute"))
+                            }
+                        }
+                    }
+                    if (currentSurface == null && playerActive) {
+                        // Surface 尚在创建中，先暂挂等待 attachSurface 后立即恢复出画
+                        pausedWaitingSurface = true
+                        runCatching { mpv?.setPropertyBoolean("pause", true) }
+                    } else if (playerActive && !stopRequested) {
+                        // keep-open=yes 播完片尾会自动把 pause 锁为 true，且 loadfile 前设 pause=false 会被 mpv 弹回；
+                        // 新文件加载完成后必须显式解除暂停，确保自动切下一集无需手动点播放即可起播。
+                        pausedWaitingSurface = false
+                        runCatching { mpv?.setPropertyBoolean("pause", false) }
+                    }
+                    refreshTracks()
+                    refreshVideoDimensions()
+                    checkAndHandleDolbyVision()
+                    _state.value = _state.value.copy(
+                        isLoading = false,
+                        isBuffering = false,
+                        eofReached = false,
+                        isPlaying = !(mpv?.getPropertyBoolean("pause") ?: false),
+                        error = null,
+                        hwdecCurrent = mpv?.getPropertyString("hwdec-current").orEmpty(),
+                    )
+                }
+
+                MPVLib.MpvEvent.MPV_EVENT_VIDEO_RECONFIG -> {
+                    refreshVideoDimensions()
+                    checkAndHandleDolbyVision()
+                }
+
+                MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
+                    refreshVideoDimensions()
+                    checkAndHandleDolbyVision()
+                    _state.value = _state.value.copy(
+                        isLoading = false,
+                        isBuffering = false,
+                        hwdecCurrent = mpv?.getPropertyString("hwdec-current").orEmpty(),
+                    )
+                }
+
+                MPVLib.MpvEvent.MPV_EVENT_END_FILE -> {
+                    // loadfile ... replace 切换码率/版本/集数时，libmpv 会先为旧流发一次 END_FILE，再为新流发 START_FILE；
+                    // 在新流 START_FILE 到达前收到的 END_FILE 属于旧流正常替换，绝不能误判为新流加载失败。
+                    if (awaitingNewStartFile) {
+                        return
+                    }
+                    val wasLoading = _state.value.isLoading
+                    val failedBeforeLoad = !loadedCurrentFile && !stopRequested && wasLoading
+                    val last = _state.value.lastLog
+                    val retryReq = currentRequest
+                    val isTransientTlsError = failedBeforeLoad && (
+                        last.contains("mbedtls", ignoreCase = true) ||
+                            last.contains("tls:", ignoreCase = true) ||
+                            last.contains("ssl", ignoreCase = true) ||
+                            last.contains("Connection reset", ignoreCase = true) ||
+                            last.contains("End of file", ignoreCase = true)
+                        )
+                    if (isTransientTlsError && !tlsRetryAttempted && retryReq != null && playerActive) {
+                        // STRM / 网盘 HTTPS 直链在切版本或带 start 续播建连时，上游 CDN 偶发提前关闭 TLS 连接（mbedtls_ssl_read -0x0）；
+                        // 退避 350ms 后自动重试一次，且改由 FILE_LOADED 后再 seek，避免开播阶段连续 Range 触发断连。
+                        tlsRetryAttempted = true
+                        val retryGen = playbackGen.get()
+                        Log.w(TAG, "Transient TLS error before load ($last), scheduling automatic retry...")
+                        pendingRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+                        val runnable = Runnable {
+                            if (playbackGen.get() == retryGen && playerActive && !stopRequested) {
+                                loadInternal(retryReq, deferStartSeek = true, isRetry = true)
+                            }
+                        }
+                        pendingRetryRunnable = runnable
+                        mainHandler.postDelayed(runnable, 350L)
+                        return
+                    }
+                    val errMsg = if (failedBeforeLoad) {
+                        when {
+                            last.contains("Failed to recognize file format", ignoreCase = true) ->
+                                "无法识别媒体格式，该播放源可能已失效"
+                            last.contains("timeout", ignoreCase = true) ->
+                                "连接视频流超时，请稍后重试"
+                            last.isNotBlank() -> "播放失败：$last"
+                            else -> "视频流加载失败，请检查线路或网络"
+                        }
+                    } else {
+                        _state.value.error
+                    }
+                    _state.value = _state.value.copy(
+                        isLoading = false,
+                        isBuffering = false,
+                        isPlaying = false,
+                        error = errMsg,
+                    )
+                }
+            }
+        }
+
+        override fun eventProperty(property: String) = Unit
+
+        override fun eventProperty(property: String, value: Long) {
+            when (property) {
+                "video-out-params/dw", "video-out-params/dh" -> refreshVideoDimensions()
+            }
+        }
+
+        override fun eventProperty(property: String, value: Double) {
+            when (property) {
+                "time-pos" -> _state.value = _state.value.copy(positionSec = value)
+                "duration" -> _state.value = _state.value.copy(durationSec = value)
+                "speed" -> _state.value = _state.value.copy(speed = value)
+            }
+        }
+
+        override fun eventProperty(property: String, value: Boolean) {
+            when (property) {
+                "pause" -> _state.value = _state.value.copy(isPlaying = !value)
+                "paused-for-cache" -> _state.value = _state.value.copy(isBuffering = value)
+                "eof-reached" -> _state.value = _state.value.copy(eofReached = value)
+            }
+        }
+
+        override fun eventProperty(property: String, value: String) {
+            when (property) {
+                "hwdec-current" -> _state.value = _state.value.copy(hwdecCurrent = value)
+                "video-params/colormatrix",
+                "video-params/gamma",
+                "video-params/primaries",
+                "video-params/pixelformat",
+                "video-params/hw-pixelformat",
+                "video-format",
+                -> checkAndHandleDolbyVision()
+            }
+        }
+    }
+
+    private val logObserver = object : MPVLib.LogObserver {
+        override fun logMessage(prefix: String, level: Int, text: String) {
+            val trimmed = text.trim()
+            if (trimmed.isEmpty()) return
+            if (level <= MPVLib.MpvLogLevel.MPV_LOG_LEVEL_ERROR) {
+                Log.e(TAG, "[$prefix] $trimmed")
+                _state.value = _state.value.copy(lastLog = "[$prefix] $trimmed")
+            } else if (level <= MPVLib.MpvLogLevel.MPV_LOG_LEVEL_WARN) {
+                Log.w(TAG, "[$prefix] $trimmed")
+            }
+        }
+    }
+
+    fun initialize(backend: MpvRenderBackend = _state.value.backend) {
+        if (mpv != null) return
+        runCatching {
+            Os.setenv("FONTCONFIG_FILE", fontInfo.fontsConf.absolutePath, true)
+            Os.setenv("FONTCONFIG_PATH", fontInfo.configDir.absolutePath, true)
+        }
+        val instance = MPVLib.create(appContext) ?: error("MPVLib.create returned null")
+        instance.setOptionString("config", "no")
+        instance.setOptionString("config-dir", fontInfo.configDir.absolutePath)
+        instance.setOptionString("sub-fonts-dir", fontInfo.fontsDir.absolutePath)
+        instance.setOptionString("sub-font", fontInfo.fontFamily)
+        instance.setOptionString("sub-font-provider", "fontconfig")
+        instance.setOptionString("sub-visibility", "yes")
+        instance.setOptionString("sub-ass-override", "no")
+        // SRT / 纯文本字幕默认字号放大并加强描边与阴影（sub-ass-override=no 保证不破坏 ASS 特效字幕）
+        instance.setOptionString("sub-font-size", "64")
+        instance.setOptionString("sub-scale", String.format(java.util.Locale.US, "%.2f", preferredSubtitleScale))
+        instance.setOptionString("sub-bold", "yes")
+        instance.setOptionString("sub-border-size", "2.6")
+        instance.setOptionString("sub-shadow-offset", "1.5")
+        instance.setOptionString("sub-margin-y", "34")
+        instance.setOptionString("embeddedfonts", "yes")
+        instance.setOptionString("blend-subtitles", "yes")
+        // profile=fast 必须在自定义渲染/HDR 参数之前应用，避免覆盖 tone-mapping / fbo-format 等设置
+        instance.setOptionString("profile", "fast")
+        instance.setOptionString("osd-level", "0")
+        instance.setOptionString("vo", backend.vo)
+        instance.setOptionString("gpu-context", "android")
+        instance.setOptionString("gpu-api", backend.gpuApi)
+        // 使用 16bit 半精度浮点 FBO 保留 HDR10 / HLG / Dolby Vision 10bit 色彩精度，避免 8bit 截断色带
+        instance.setOptionString("fbo-format", "rgba16f")
+        instance.setOptionString("tone-mapping", "bt.2446a")
+        // Android OpenGL ES 下关闭动态 compute-peak 并禁用 EGL colorspace 直通，由 libplacebo 统一完成 DV/HDR 色调映射，防止发绿/偏色
+        instance.setOptionString("hdr-compute-peak", "no")
+        instance.setOptionString("gamut-mapping-mode", "perceptual")
+        instance.setOptionString("target-colorspace-hint", "no")
+        instance.setOptionString("opengl-pbo", "no")
+        instance.setOptionString("hwdec", preferredHwdec)
+        instance.setOptionString("hwdec-codecs", "all")
+        // 自动多线程 FFmpeg 软解，保障 4K 杜比视界 / HDR10 / 10bit 软解流畅播放
+        instance.setOptionString("vd-lavc-threads", "0")
+        instance.setOptionString("keep-open", "yes")
+        instance.setOptionString("cache", "yes")
+        instance.setOptionString("demuxer-max-bytes", "67108864")
+        instance.setOptionString("demuxer-readahead-secs", "20")
+        instance.setOptionString("network-timeout", "20")
+        // multiple_requests=0 禁止 FFmpeg 复用可能已被 STRM/网盘 CDN 关闭的 HTTPS 持久连接，避免 mbedtls_ssl_read -0x0
+        instance.setOptionString(
+            "stream-lavf-o",
+            "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5,multiple_requests=0",
+        )
+        instance.setOptionString("sub-auto", "fuzzy")
+        instance.setOptionString("tls-verify", "no")
+        instance.setOptionString("ytdl", "no")
+
+        val initialChain = ShaderChainBuilder.buildChain(shaderDir, _state.value.shaderPreset)
+        if (initialChain.isNotEmpty()) {
+            instance.setOptionString("glsl-shaders", initialChain)
+        }
+
+        instance.init()
+        instance.addObserver(eventObserver)
+        instance.addLogObserver(logObserver)
+        instance.observeProperty("time-pos", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
+        instance.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
+        instance.observeProperty("speed", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
+        instance.observeProperty("pause", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
+        instance.observeProperty("paused-for-cache", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
+        instance.observeProperty("eof-reached", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
+        instance.observeProperty("hwdec-current", MPVLib.MpvFormat.MPV_FORMAT_STRING)
+        instance.observeProperty("video-out-params/dw", MPVLib.MpvFormat.MPV_FORMAT_INT64)
+        instance.observeProperty("video-out-params/dh", MPVLib.MpvFormat.MPV_FORMAT_INT64)
+        instance.observeProperty("video-params/colormatrix", MPVLib.MpvFormat.MPV_FORMAT_STRING)
+        instance.observeProperty("video-params/gamma", MPVLib.MpvFormat.MPV_FORMAT_STRING)
+        instance.observeProperty("video-params/primaries", MPVLib.MpvFormat.MPV_FORMAT_STRING)
+        instance.observeProperty("video-params/pixelformat", MPVLib.MpvFormat.MPV_FORMAT_STRING)
+        instance.observeProperty("video-params/hw-pixelformat", MPVLib.MpvFormat.MPV_FORMAT_STRING)
+        instance.observeProperty("video-format", MPVLib.MpvFormat.MPV_FORMAT_STRING)
+
+        mpv = instance
+        _state.value = _state.value.copy(isReady = true, backend = backend, error = null)
+
+        currentSurface?.let { instance.attachSurface(it) }
+        pendingRequest?.let {
+            pendingRequest = null
+            load(it)
+        }
+    }
+
+    fun attachSurface(surface: Surface, width: Int = 0, height: Int = 0) {
+        currentSurface = surface
+        if (width > 0 && height > 0) {
+            lastSurfaceWidth = width
+            lastSurfaceHeight = height
+        }
+        val instance = mpv ?: run {
+            initialize()
+            mpv
+        } ?: return
+        instance.attachSurface(surface)
+        if (lastSurfaceWidth > 0 && lastSurfaceHeight > 0) {
+            runCatching {
+                instance.setPropertyString("android-surface-size", "${lastSurfaceWidth}x${lastSurfaceHeight}")
+            }
+        }
+        instance.setPropertyString("vo", _state.value.backend.vo)
+        instance.setPropertyString("force-window", "yes")
+        if (pausedWaitingSurface && playerActive) {
+            pausedWaitingSurface = false
+            runCatching { instance.setPropertyBoolean("pause", false) }
+        }
+    }
+
+    /**
+     * 同步 Android SurfaceView 真实像素尺寸给 libmpv：
+     * 进入/退出画中画（PiP）、横竖屏旋转或分屏缩放时 Surface 不一定会重建，
+     * 必须在 surfaceChanged 中更新 android-surface-size，否则 gpu-next 视口会停留在旧尺寸导致画面拉伸/裁切。
+     */
+    fun setSurfaceSize(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        lastSurfaceWidth = width
+        lastSurfaceHeight = height
+        val instance = mpv ?: return
+        runCatching {
+            instance.setPropertyString("android-surface-size", "${width}x${height}")
+        }
+    }
+
+    /**
+     * 退出小窗（PiP）返回全屏或窗口尺寸突变后，同步最新 Surface 尺寸并重放当前画面比例参数，
+     * 强制 libmpv VO 重新计算输出视口，避免必须手动切换画面比例才能恢复正常。
+     */
+    fun reapplyViewportAfterResize(width: Int = 0, height: Int = 0) {
+        val targetW = if (width > 0) width else lastSurfaceWidth
+        val targetH = if (height > 0) height else lastSurfaceHeight
+        if (targetW > 0 && targetH > 0) {
+            setSurfaceSize(targetW, targetH)
+        }
+        setAspectMode(_state.value.aspectMode)
+    }
+
+    fun detachSurface() {
+        currentSurface = null
+        mpv?.let {
+            it.setPropertyString("vo", "null")
+            it.setPropertyString("force-window", "no")
+            it.detachSurface()
+        }
+    }
+
+    fun load(request: PlaybackRequest) {
+        loadInternal(request, deferStartSeek = false, isRetry = false)
+    }
+
+    private fun loadInternal(
+        request: PlaybackRequest,
+        deferStartSeek: Boolean,
+        isRetry: Boolean,
+    ) {
+        pendingRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingRetryRunnable = null
+        playbackGen.incrementAndGet()
+        playerActive = true
+        pausedWaitingSurface = false
+        currentRequest = request
+        if (!isRetry) {
+            tlsRetryAttempted = false
+        }
+        val instance = mpv ?: run {
+            pendingRequest = request
+            initialize()
+            return
+        }
+        applyShader(request.initialShader)
+
+        // 若此前 Surface 已就绪，确保 vo 已从 null 恢复，避免二次进播或重播黑屏无画面
+        if (currentSurface != null) {
+            instance.setPropertyString("vo", _state.value.backend.vo)
+            instance.setPropertyString("force-window", "yes")
+        }
+
+        // 每次加载前重置 HTTP 头，防止上次飞牛内网鉴权头污染 STRM / 外部 CDN 直链；
+        // mpv http-header-fields 以英文逗号分隔字段，过滤含逗号的值避免把头撕碎导致 CDN 断连。
+        instance.setPropertyString("user-agent", request.userAgent?.takeIf { it.isNotBlank() } ?: "AniBox-Mobile/1.0")
+        instance.setPropertyString("referrer", request.referer.orEmpty())
+        val safeHeaders = request.headers.entries.filter { (k, v) ->
+            k.isNotBlank() && v.isNotBlank() && !k.contains(',') && !v.contains(',') &&
+                !k.equals("User-Agent", ignoreCase = true) && !k.equals("Referer", ignoreCase = true)
+        }
+        val headerValue = if (safeHeaders.isNotEmpty()) {
+            safeHeaders.joinToString(",") { "${it.key.trim()}: ${it.value.trim()}" }
+        } else {
+            ""
+        }
+        instance.setPropertyString("http-header-fields", headerValue)
+        pendingResumeSec = request.startPositionSec.coerceAtLeast(0.0)
+        // 通过 mpv 的 start 属性直达目标时间点；若为 TLS 断连后的自动重试，则先从 0 建连成功后再在 FILE_LOADED 里 seek
+        instance.setPropertyString(
+            "start",
+            if (!deferStartSeek && pendingResumeSec > 0.5) pendingResumeSec.toString() else "none",
+        )
+        loadedCurrentFile = false
+        stopRequested = false
+        awaitingNewStartFile = true
+        userLockedHwdecForCurrentFile = false
+        lastAddedExternalSid = -1
+        val preHint = inspectRequestColorHints(request)
+        currentRequestHintsDv = preHint.isDolbyVision
+        currentRequestHintsHdr = preHint.isHdrOr10Bit
+        if ((preHint.isDolbyVision || preHint.isHdrOr10Bit) && preferredHwdec.contains("mediacodec", ignoreCase = true)) {
+            // 起播前即识别为杜比视界 / HDR / 10bit：直接先切 FFmpeg 软解，避免 MediaCodec 丢弃 RPU/HDR 元数据导致首帧发绿或退化为 SDR
+            autoSoftForColorSpace = true
+            Log.i(
+                TAG,
+                "Pre-load DV/HDR hint detected (dv=${preHint.isDolbyVision} hdr=${preHint.isHdrOr10Bit}), using hwdec=no for accurate libplacebo tone-mapping",
+            )
+            instance.setPropertyString("hwdec", "no")
+        } else if (autoSoftForColorSpace) {
+            autoSoftForColorSpace = false
+            instance.setPropertyString("hwdec", preferredHwdec)
+        }
+        instance.setPropertyBoolean("pause", false)
+
+        _state.value = _state.value.copy(
+            isLoading = true,
+            isBuffering = false,
+            eofReached = false,
+            positionSec = pendingResumeSec,
+            durationSec = 0.0,
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList(),
+            videoWidth = 0,
+            videoHeight = 0,
+            isDolbyVision = preHint.isDolbyVision,
+            lastLog = "",
+            error = null,
+        )
+        instance.command(arrayOf("loadfile", request.url, "replace"))
+        // loadfile 之后再次显式解除暂停，避免上一集处于 keep-open 片尾时前置 pause=false 被弹回
+        instance.setPropertyBoolean("pause", false)
+
+        request.subtitlePaths.forEach { path ->
+            instance.command(arrayOf("sub-add", path, "auto"))
+        }
+        request.danmakuAssPath?.takeIf { it.isNotBlank() }?.let { path ->
+            instance.command(arrayOf("sub-add", path, "select", "Danmaku"))
+        }
+    }
+
+    fun refreshTracks() {
+        val instance = mpv ?: return
+        val raw = runCatching { instance.getPropertyString("track-list") }.getOrNull() ?: return
+        runCatching {
+            val arr = JSONArray(raw)
+            val audios = mutableListOf<MpvTrack>()
+            val subs = mutableListOf<MpvTrack>()
+            var activeAid = -1
+            var activeSid = -1
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val type = obj.optString("type")
+                val id = obj.optInt("id", -1)
+                if (id <= 0) continue
+                val selected = obj.optBoolean("selected", false)
+                val track = MpvTrack(
+                    id = id,
+                    type = type,
+                    title = obj.optString("title", ""),
+                    lang = obj.optString("lang", ""),
+                    codec = obj.optString("codec", ""),
+                    selected = selected,
+                    external = obj.optBoolean("external", false),
+                )
+                when (type) {
+                    "audio" -> {
+                        audios += track
+                        if (selected) activeAid = id
+                    }
+                    "sub" -> {
+                        subs += track
+                        if (selected) activeSid = id
+                    }
+                }
+            }
+            _state.value = _state.value.copy(
+                audioTracks = audios,
+                subtitleTracks = subs,
+                currentAid = activeAid,
+                currentSid = activeSid,
+            )
+        }
+    }
+
+    fun selectAudioTrack(trackId: Int) {
+        val instance = mpv ?: return
+        instance.setPropertyString("aid", trackId.toString())
+        refreshTracks()
+    }
+
+    fun selectSubtitleTrack(trackId: Int?) {
+        val instance = mpv ?: return
+        if (trackId == null || trackId <= 0) {
+            instance.setPropertyString("sid", "no")
+            instance.setPropertyBoolean("sub-visibility", false)
+            _state.value = _state.value.copy(currentSid = -1)
+        } else {
+            instance.setPropertyString("sid", trackId.toString())
+            instance.setPropertyBoolean("sub-visibility", true)
+        }
+        refreshTracks()
+    }
+
+    fun setSubtitleScale(scale: Float) {
+        val clamped = (kotlin.math.round(scale.coerceIn(0.5f, 2.5f) * 20f) / 20f)
+        preferredSubtitleScale = clamped
+        mpv?.setPropertyDouble("sub-scale", clamped.toDouble())
+        _state.value = _state.value.copy(subtitleScale = clamped)
+    }
+
+    fun setAspectMode(mode: VideoAspectMode) {
+        val instance = mpv ?: return
+        when (mode) {
+            VideoAspectMode.FIT -> {
+                instance.setPropertyString("keepaspect", "yes")
+                instance.setPropertyString("panscan", "0")
+                instance.setPropertyString("video-aspect-override", "-1")
+            }
+            VideoAspectMode.FILL -> {
+                instance.setPropertyString("keepaspect", "yes")
+                instance.setPropertyString("video-aspect-override", "-1")
+                instance.setPropertyString("panscan", "1")
+            }
+            VideoAspectMode.RATIO_16_9 -> {
+                instance.setPropertyString("keepaspect", "yes")
+                instance.setPropertyString("panscan", "0")
+                instance.setPropertyString("video-aspect-override", "16:9")
+            }
+            VideoAspectMode.STRETCH -> {
+                // 关闭宽高比锁定 + panscan=0：上下左右拉伸铺满屏幕且不裁切任何画面
+                instance.setPropertyString("panscan", "0")
+                instance.setPropertyString("video-aspect-override", "-1")
+                instance.setPropertyString("keepaspect", "no")
+            }
+        }
+        _state.value = _state.value.copy(aspectMode = mode)
+    }
+
+    fun togglePause() {
+        val instance = mpv ?: return
+        val atEof = runCatching { instance.getPropertyBoolean("eof-reached") }.getOrNull() == true ||
+            (_state.value.durationSec > 1.0 && _state.value.positionSec >= _state.value.durationSec - 0.5)
+        if (atEof) {
+            // keep-open=yes 到达片尾后直接设 pause=false 会被 mpv 弹回，必须先 seek 到 0 再恢复播放
+            runCatching { instance.command(arrayOf("seek", "0", "absolute")) }
+            instance.setPropertyBoolean("pause", false)
+            _state.value = _state.value.copy(eofReached = false, isPlaying = true, positionSec = 0.0)
+            return
+        }
+        val paused = instance.getPropertyBoolean("pause") ?: false
+        val nextPaused = !paused
+        instance.setPropertyBoolean("pause", nextPaused)
+        _state.value = _state.value.copy(isPlaying = !nextPaused)
+    }
+
+    fun pause() {
+        mpv?.setPropertyBoolean("pause", true)
+        _state.value = _state.value.copy(isPlaying = false)
+    }
+
+    /**
+     * 切集 / 切换版本 / 异步解析下一条播放链前立刻中止旧流并释放其 HTTPS/TLS 连接
+     * （避免单连接/限流 STRM 网盘并发踢断新流），同时清零上一集的播放、片尾与错误日志状态。
+     */
+    fun prepareForSwitch() {
+        pendingRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingRetryRunnable = null
+        loadedCurrentFile = false
+        stopRequested = true
+        awaitingNewStartFile = true
+        mpv?.let {
+            runCatching {
+                it.setPropertyBoolean("pause", true)
+                it.command(arrayOf("stop"))
+            }
+        }
+        _state.value = _state.value.copy(
+            isLoading = true,
+            isBuffering = false,
+            isPlaying = false,
+            eofReached = false,
+            positionSec = 0.0,
+            durationSec = 0.0,
+            lastLog = "",
+            error = null,
+        )
+    }
+
+    /** 切换码率等场景下，提前屏蔽旧转码会话被服务端关闭时触发的瞬时 END_FILE 误报错 */
+    fun suppressPendingEndError() {
+        stopRequested = true
+    }
+
+    /** 仅当期间未开启新播放会话时才执行异步停止，防止退出旧播放器的异步 stop() 误杀新起播视频 */
+    fun stopIfGeneration(expectedGen: Long) {
+        if (playbackGen.get() != expectedGen) return
+        stop()
+    }
+
+    fun stop() {
+        pendingRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingRetryRunnable = null
+        playbackGen.incrementAndGet()
+        playerActive = false
+        pausedWaitingSurface = false
+        stopRequested = true
+        awaitingNewStartFile = false
+        pendingRequest = null
+        currentRequest = null
+        pendingResumeSec = 0.0
+        lastAddedExternalSid = -1
+        mpv?.let {
+            it.setPropertyBoolean("pause", true)
+            it.command(arrayOf("stop"))
+        }
+        _state.value = _state.value.copy(
+            isLoading = false,
+            isBuffering = false,
+            isPlaying = false,
+            eofReached = false,
+            error = null,
+        )
+    }
+
+    fun seekTo(positionSec: Double) {
+        val clamped = positionSec.coerceAtLeast(0.0)
+        mpv?.command(arrayOf("seek", clamped.toString(), "absolute"))
+        _state.value = _state.value.copy(positionSec = clamped)
+    }
+
+    fun seekRelative(deltaSec: Double) {
+        mpv?.command(arrayOf("seek", deltaSec.toString(), "relative"))
+    }
+
+    fun setSpeed(speed: Double) {
+        val clamped = speed.coerceIn(0.25, 4.0)
+        mpv?.setPropertyDouble("speed", clamped)
+        _state.value = _state.value.copy(speed = clamped)
+    }
+
+    fun setHwdec(mode: String) {
+        preferredHwdec = mode
+        autoSoftForColorSpace = false
+        userLockedHwdecForCurrentFile = true
+        val instance = mpv ?: return
+        instance.setPropertyString("hwdec", mode)
+        _state.value = _state.value.copy(hwdecCurrent = instance.getPropertyString("hwdec-current").orEmpty())
+    }
+
+    private fun refreshVideoDimensions() {
+        val instance = mpv ?: return
+        var dw = runCatching { instance.getPropertyInt("video-out-params/dw") }.getOrNull() ?: 0
+        var dh = runCatching { instance.getPropertyInt("video-out-params/dh") }.getOrNull() ?: 0
+        if (dw <= 0 || dh <= 0) {
+            dw = runCatching { instance.getPropertyInt("video-params/dw") }.getOrNull() ?: 0
+            dh = runCatching { instance.getPropertyInt("video-params/dh") }.getOrNull() ?: 0
+        }
+        if (dw <= 0 || dh <= 0) {
+            val rawW = runCatching { instance.getPropertyInt("video-params/w") }.getOrNull() ?: 0
+            val rawH = runCatching { instance.getPropertyInt("video-params/h") }.getOrNull() ?: 0
+            val rotate = (runCatching { instance.getPropertyInt("video-params/rotate") }.getOrNull() ?: 0) % 360
+            val swapped = rotate == 90 || rotate == 270 || rotate == -90 || rotate == -270
+            dw = if (swapped) rawH else rawW
+            dh = if (swapped) rawW else rawH
+        }
+        if (dw > 0 && dh > 0 && (_state.value.videoWidth != dw || _state.value.videoHeight != dh)) {
+            _state.value = _state.value.copy(videoWidth = dw, videoHeight = dh)
+        }
+    }
+
+    private data class ColorSpacePreHint(
+        val isDolbyVision: Boolean,
+        val isHdrOr10Bit: Boolean,
+    )
+
+    private fun inspectRequestColorHints(request: PlaybackRequest): ColorSpacePreHint {
+        val decodedUrl = runCatching {
+            java.net.URLDecoder.decode(request.url, "UTF-8")
+        }.getOrDefault(request.url)
+        val combined = listOfNotNull(request.hdrHint, request.title, decodedUrl)
+            .joinToString(" ")
+            .lowercase()
+        val isDv = combined.contains("dolby") ||
+            combined.contains("dovi") ||
+            combined.contains("dvhe") ||
+            combined.contains("dvh1") ||
+            combined.contains("杜比视界") ||
+            combined.contains("杜比世界") ||
+            DV_TOKEN_REGEX.containsMatchIn(combined)
+        val isHdr = isDv ||
+            combined.contains("hdr10") ||
+            combined.contains("hdr+") ||
+            combined.contains("smpte2084") ||
+            combined.contains("bt2020") ||
+            combined.contains("bt.2020") ||
+            combined.contains("hi10p") ||
+            HDR_TOKEN_REGEX.containsMatchIn(combined)
+        return ColorSpacePreHint(isDolbyVision = isDv, isHdrOr10Bit = isHdr)
+    }
+
+    /**
+     * 检测杜比视界（Dolby Vision）、HDR10 / HLG / BT.2020 及 10bit/12bit 视频流：
+     * Android MediaCodec 的 mediacodec-copy 会丢弃 DOVI RPU 元数据导致 Profile 5/7/8 发绿/偏紫，
+     * 且在部分机型/模拟器上会将 10bit HDR10 / HLG / Hi10P 退化为 8bit SDR 或出现色彩异常；
+     * 检测到上述格式时自动切换 FFmpeg 多线程软解（hwdec=no），由 gpu-next (libplacebo) 完整执行 RPU 与色调映射。
+     */
+    private fun checkAndHandleDolbyVision() {
+        val instance = mpv ?: return
+        val matrix = runCatching { instance.getPropertyString("video-params/colormatrix") }.getOrNull().orEmpty().lowercase()
+        val gamma = runCatching { instance.getPropertyString("video-params/gamma") }.getOrNull().orEmpty().lowercase()
+        val primaries = runCatching { instance.getPropertyString("video-params/primaries") }.getOrNull().orEmpty().lowercase()
+        val pixFmt = runCatching { instance.getPropertyString("video-params/pixelformat") }.getOrNull().orEmpty().lowercase()
+        val hwPixFmt = runCatching { instance.getPropertyString("video-params/hw-pixelformat") }.getOrNull().orEmpty().lowercase()
+        val format = runCatching { instance.getPropertyString("video-format") }.getOrNull().orEmpty().lowercase()
+        val codec = runCatching { instance.getPropertyString("video-codec") }.getOrNull().orEmpty().lowercase()
+        val bits = runCatching { instance.getPropertyInt("video-params/bits-per-component") }.getOrNull() ?: 0
+
+        // 同时读取 demuxer 层的 track-list（不受 MediaCodec 丢帧元数据影响）
+        var trackIndicatesDv = false
+        val trackRaw = runCatching { instance.getPropertyString("track-list") }.getOrNull()
+        if (!trackRaw.isNullOrBlank()) {
+            runCatching {
+                val arr = JSONArray(trackRaw)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    if (obj.optString("type") != "video" || !obj.optBoolean("selected", false)) continue
+                    if (obj.optBoolean("dolby-vision", false)) {
+                        trackIndicatesDv = true
+                        break
+                    }
+                    val desc = (obj.optString("codec-desc") + " " + obj.optString("title")).lowercase()
+                    if (desc.contains("dolby") || desc.contains("dovi") || desc.contains("dvhe") || desc.contains("dvh1")) {
+                        trackIndicatesDv = true
+                        break
+                    }
+                }
+            }
+        }
+
+        val isDv = currentRequestHintsDv ||
+            trackIndicatesDv ||
+            matrix.contains("dolby") ||
+            gamma.contains("dolby") ||
+            gamma.contains("dovi") ||
+            format.contains("dvhe") ||
+            format.contains("dvh1") ||
+            format.contains("dovi") ||
+            codec.contains("dolby") ||
+            codec.contains("dvhe") ||
+            codec.contains("dvh1")
+
+        val isHdrOrHighBit = isDv ||
+            currentRequestHintsHdr ||
+            gamma == "pq" ||
+            gamma.contains("smpte2084") ||
+            gamma == "hlg" ||
+            primaries.contains("bt.2020") ||
+            matrix.contains("bt.2020") ||
+            bits >= 10 ||
+            pixFmt.contains("p10") ||
+            pixFmt.contains("p12") ||
+            pixFmt.contains("p010") ||
+            hwPixFmt.contains("p10") ||
+            hwPixFmt.contains("p12") ||
+            hwPixFmt.contains("p010")
+
+        if (isDv && !_state.value.isDolbyVision) {
+            _state.value = _state.value.copy(isDolbyVision = true)
+        }
+        if (!isHdrOrHighBit || userLockedHwdecForCurrentFile) return
+
+        val currentHw = runCatching { instance.getPropertyString("hwdec-current") }.getOrNull().orEmpty().lowercase()
+        val configuredHw = runCatching { instance.getPropertyString("hwdec") }.getOrNull().orEmpty().lowercase()
+        if (!autoSoftForColorSpace && (currentHw.contains("mediacodec") || configuredHw.contains("mediacodec"))) {
+            autoSoftForColorSpace = true
+            Log.i(
+                TAG,
+                "DV/HDR/10bit detected (dv=$isDv matrix=$matrix gamma=$gamma primaries=$primaries bits=$bits fmt=$pixFmt/$hwPixFmt), switching hwdec -> no",
+            )
+            runCatching {
+                instance.setPropertyString("hwdec", "no")
+            }
+            _state.value = _state.value.copy(
+                hwdecCurrent = runCatching { instance.getPropertyString("hwdec-current") }.getOrNull().orEmpty(),
+            )
+        }
+    }
+
+    fun setDeband(enabled: Boolean) {
+        val instance = mpv ?: return
+        instance.setPropertyBoolean("deband", enabled)
+        _state.value = _state.value.copy(debandEnabled = enabled)
+    }
+
+    fun setToneMapping(mode: String) {
+        val instance = mpv ?: return
+        instance.setPropertyString("tone-mapping", mode)
+        _state.value = _state.value.copy(toneMapping = mode)
+    }
+
+    fun setColorEq(
+        brightness: Int = _state.value.brightness,
+        contrast: Int = _state.value.contrast,
+        saturation: Int = _state.value.saturation,
+        gamma: Int = _state.value.gamma,
+    ) {
+        val instance = mpv ?: return
+        val b = brightness.coerceIn(-50, 50)
+        val c = contrast.coerceIn(-50, 50)
+        val s = saturation.coerceIn(-50, 50)
+        val g = gamma.coerceIn(-50, 50)
+        instance.setPropertyInt("brightness", b)
+        instance.setPropertyInt("contrast", c)
+        instance.setPropertyInt("saturation", s)
+        instance.setPropertyInt("gamma", g)
+        _state.value = _state.value.copy(brightness = b, contrast = c, saturation = s, gamma = g)
+    }
+
+    fun resetColorEq() = setColorEq(0, 0, 0, 0)
+
+    fun applyShader(preset: ShaderPreset) {
+        val chain = ShaderChainBuilder.buildChain(shaderDir, preset)
+        mpv?.setPropertyString("glsl-shaders", chain)
+        _state.value = _state.value.copy(shaderPreset = preset)
+        Log.i(TAG, "applyShader=${preset.key} files=${preset.shaderFiles.size}")
+    }
+
+    fun addAssSubtitle(path: String, select: Boolean = true, title: String = "外挂字幕") {
+        val instance = mpv ?: return
+        val mode = if (select) "select" else "auto"
+        val prevExtSid = lastAddedExternalSid
+        if (prevExtSid > 0) {
+            runCatching {
+                instance.command(arrayOf("sub-remove", prevExtSid.toString()))
+            }
+            lastAddedExternalSid = -1
+        }
+        val cleanTitle = title.trim().ifBlank { "外挂字幕" }
+        instance.command(arrayOf("sub-add", path, mode, cleanTitle))
+        if (select) {
+            instance.setPropertyBoolean("sub-visibility", true)
+        }
+        refreshTracks()
+        val added = _state.value.subtitleTracks.lastOrNull { it.external }
+        if (added != null) {
+            lastAddedExternalSid = added.id
+        }
+    }
+
+    fun readMediaStats(): MpvMediaStats {
+        val instance = mpv ?: return MpvMediaStats()
+        fun str(prop: String) = runCatching { instance.getPropertyString(prop) }.getOrNull().orEmpty()
+        fun dbl(prop: String) = runCatching { instance.getPropertyDouble(prop) }.getOrNull() ?: 0.0
+        fun lng(prop: String) = runCatching { instance.getPropertyInt(prop)?.toLong() }.getOrNull() ?: 0L
+
+        val fps = dbl("estimated-vf-fps").takeIf { it > 0.1 } ?: dbl("container-fps")
+        val colorMatrix = str("video-params/colormatrix")
+        val colorGamma = str("video-params/gamma")
+        val isDv = _state.value.isDolbyVision ||
+            colorMatrix.contains("dolby", ignoreCase = true) ||
+            colorGamma.contains("dolby", ignoreCase = true)
+        return MpvMediaStats(
+            width = lng("video-params/w").toInt(),
+            height = lng("video-params/h").toInt(),
+            videoCodec = str("video-format").ifBlank { str("video-codec") },
+            fps = fps,
+            videoBitrateBps = dbl("video-bitrate"),
+            audioBitrateBps = dbl("audio-bitrate"),
+            hwdec = str("hwdec-current").ifBlank { "软件" },
+            pixelFormat = str("video-params/hw-pixelformat").ifBlank { str("video-params/pixelformat") },
+            colorPrimaries = str("video-params/primaries"),
+            colorGamma = colorGamma,
+            colorMatrix = colorMatrix,
+            isDolbyVision = isDv,
+            bitsPerComponent = lng("video-params/bits-per-component").toInt(),
+            droppedFrames = lng("frame-drop-count"),
+            decoderDroppedFrames = lng("decoder-frame-drop-count"),
+            audioCodec = str("audio-codec-name"),
+            audioChannels = lng("audio-params/channel-count").toInt(),
+            audioSampleRate = lng("audio-params/samplerate").toInt(),
+            cacheSpeedBytesPerSec = dbl("cache-speed"),
+            cacheDurationSec = dbl("demuxer-cache-duration"),
+            avSyncSec = dbl("avsync"),
+        )
+    }
+
+    fun destroy() {
+        detachSurface()
+        mpv?.let {
+            it.removeObserver(eventObserver)
+            it.removeLogObserver(logObserver)
+            it.destroy()
+        }
+        mpv = null
+        _state.value = _state.value.copy(isReady = false, isPlaying = false)
+    }
+
+    private companion object {
+        const val TAG = "AniBoxPlayer"
+        val DV_TOKEN_REGEX = Regex("""(?:^|[^a-z0-9])dv(?:[^a-z0-9]|$)""")
+        val HDR_TOKEN_REGEX = Regex("""(?:^|[^a-z0-9])(hdr|hlg|10bit|10-bit)(?:[^a-z0-9]|$)""")
+    }
+}

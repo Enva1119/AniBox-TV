@@ -1,0 +1,575 @@
+package com.anibox.mobile.ui
+
+import android.app.Activity
+import android.os.Build
+import android.view.View
+import androidx.core.view.WindowCompat
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalContext
+import com.anibox.mobile.ui.theme.GlasmioMotion
+import com.anibox.core.model.FnEpisode
+import com.anibox.core.model.FnMediaItem
+import com.anibox.core.model.FnSession
+import com.anibox.core.model.PlaybackRequest
+import com.anibox.core.model.ShaderPreset
+import com.anibox.core.network.FnApiClient
+import com.anibox.core.network.FnMediaRepository
+import com.anibox.core.player.MpvPlayerController
+import com.anibox.mobile.auth.LoginScreen
+import com.anibox.mobile.ui.components.AtmosphereBackground
+import com.anibox.mobile.ui.components.BottomNavBar
+import com.anibox.mobile.ui.components.MainTab
+import com.anibox.mobile.ui.navigation.TabletTopCapsule
+import com.anibox.mobile.ui.theme.LocalAniBoxLayout
+import com.anibox.mobile.ui.detail.DetailScreen
+import com.anibox.mobile.ui.home.HomeScreen
+import com.anibox.mobile.ui.library.LibraryDetailScreen
+import com.anibox.mobile.ui.library.LibraryScreen
+import com.anibox.mobile.ui.player.FullPlayerScreen
+import com.anibox.mobile.tvbox.OnlinePlayContext
+import com.anibox.mobile.ui.profile.MobileReleaseResult
+import com.anibox.mobile.ui.profile.MobileUpdateChecker
+import com.anibox.mobile.ui.profile.MobileUpdatePromptDialog
+import com.anibox.mobile.ui.profile.PlayerPrefStore
+import com.anibox.mobile.ui.profile.ProfileScreen
+import kotlinx.coroutines.delay
+
+private sealed interface AppRoute {
+    data object Main : AppRoute
+    data class Library(
+        val guid: String,
+        val name: String,
+        val initialFolder: FnMediaItem? = null,
+    ) : AppRoute
+    data class Detail(
+        val itemGuid: String,
+        val seedItem: FnMediaItem? = null,
+        val backTo: AppRoute = Main,
+    ) : AppRoute
+    data class Player(
+        val targetGuid: String?,
+        val episodes: List<FnEpisode> = emptyList(),
+        val preferredMediaGuid: String? = null,
+        val fromStart: Boolean = false,
+        val directRequest: PlaybackRequest? = null,
+        val onlinePlayContext: OnlinePlayContext? = null,
+        val returnToDiagnosticsLab: Boolean = false,
+        val backTo: AppRoute = Main,
+        val launchId: Long = System.nanoTime(),
+    ) : AppRoute
+    data object Login : AppRoute
+}
+
+@Composable
+fun AppShell(
+    controller: MpvPlayerController,
+    apiClient: FnApiClient,
+    mediaRepository: FnMediaRepository,
+    session: FnSession?,
+    isDark: Boolean,
+    isInPipMode: Boolean = false,
+    onPlayerActiveChanged: (Boolean) -> Unit = {},
+    onToggleTheme: () -> Unit,
+    onSaveSession: (FnSession) -> Unit,
+    onClearSession: () -> Unit,
+) {
+    val context = LocalContext.current
+    val prefStore = remember(context) { PlayerPrefStore(context) }
+    var playerPrefs by remember { mutableStateOf(prefStore.load()) }
+
+    LaunchedEffect(Unit) {
+        controller.applyShader(playerPrefs.defaultShader)
+        controller.setHwdec(if (playerPrefs.hwdecEnabled) "mediacodec-copy" else "no")
+        controller.setSubtitleScale(playerPrefs.subtitleScale)
+    }
+
+    var route by remember { mutableStateOf<AppRoute>(AppRoute.Main) }
+    var currentTab by remember { mutableStateOf(MainTab.HOME) }
+    var tabCollapsed by remember { mutableStateOf(false) }
+    var scrollToTopSignal by remember { mutableIntStateOf(0) }
+    var homeRefreshSignal by remember { mutableIntStateOf(0) }
+    var discoverScrollToTopSignal by remember { mutableIntStateOf(0) }
+    var discoverRefreshSignal by remember { mutableIntStateOf(0) }
+    var reopenDiagnosticsLab by remember { mutableStateOf(false) }
+    var profileSubPageOpen by remember { mutableStateOf(false) }
+    var pendingUpdatePrompt by remember { mutableStateOf<MobileReleaseResult?>(null) }
+
+    LaunchedEffect(Unit) {
+        delay(1500)
+        MobileUpdateChecker.check(context, force = false).onSuccess { res ->
+            if (res.hasUpdate && !MobileUpdateChecker.isVersionIgnored(context, res.latestVersion)) {
+                pendingUpdatePrompt = res
+            }
+        }
+    }
+    val layout = LocalAniBoxLayout.current
+    val useTabletTopCapsule = layout.isTablet
+    var lastLibraryRoute by remember { mutableStateOf<AppRoute.Library?>(null) }
+    var lastDetailRoute by remember { mutableStateOf<AppRoute.Detail?>(null) }
+    var lastPlayerRoute by remember { mutableStateOf<AppRoute.Player?>(null) }
+
+    val r = route
+    LaunchedEffect(r) {
+        onPlayerActiveChanged(r is AppRoute.Player)
+        if (r is AppRoute.Main) tabCollapsed = false
+        if (r is AppRoute.Library) lastLibraryRoute = r
+        if (r is AppRoute.Detail) lastDetailRoute = r
+        if (r is AppRoute.Player) lastPlayerRoute = r
+    }
+    LaunchedEffect(profileSubPageOpen) {
+        if (!profileSubPageOpen) tabCollapsed = false
+    }
+
+    // 单一事实源：按当前页面背景明暗统一控制顶部状态栏与底部导航栏图标反色
+    // - 首页(全出血 Hero 大海报)、详情页(深色剧照横幅)、播放器 -> 始终白色状态栏图标(lightStatusBars = false)
+    // - 发现页 / 我的页 / 媒体库 / 登录页 -> 浅色主题深色图标(!isDark)，深色主题白色图标
+    val useDarkStatusBarIcons = when {
+        r is AppRoute.Detail -> false
+        r is AppRoute.Player -> false
+        r is AppRoute.Main && currentTab == MainTab.HOME -> false
+        else -> !isDark
+    }
+    val useDarkNavBarIcons = when {
+        r is AppRoute.Player -> false
+        else -> !isDark
+    }
+    LaunchedEffect(useDarkStatusBarIcons, useDarkNavBarIcons) {
+        val window = (context as? Activity)?.window ?: return@LaunchedEffect
+        val decor = window.decorView
+        val controller = WindowCompat.getInsetsController(window, decor)
+        controller.isAppearanceLightStatusBars = useDarkStatusBarIcons
+        controller.isAppearanceLightNavigationBars = useDarkNavBarIcons
+        @Suppress("DEPRECATION")
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            var flags = decor.systemUiVisibility
+            flags = if (useDarkStatusBarIcons) {
+                flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            } else {
+                flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
+            }
+            decor.systemUiVisibility = flags
+        }
+    }
+
+    val tabScrollConnection = remember {
+        object : NestedScrollConnection {
+            private var accumulated = 0f
+            private val threshold = 18f
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                val dy = consumed.y
+                if (dy == 0f) return Offset.Zero
+                if ((dy > 0f && accumulated < 0f) || (dy < 0f && accumulated > 0f)) {
+                    accumulated = 0f
+                }
+                accumulated += dy
+                if (accumulated < -threshold) {
+                    tabCollapsed = true
+                    accumulated = 0f
+                } else if (accumulated > threshold) {
+                    tabCollapsed = false
+                    accumulated = 0f
+                }
+                return Offset.Zero
+            }
+        }
+    }
+
+    // Glasmio iOS 27 导航视差：被二级页覆盖时，底层主页向左平滑位移 30%
+    val isCoveredBySubRoute = r is AppRoute.Library || r is AppRoute.Detail || r is AppRoute.Login ||
+        (r is AppRoute.Player && r.backTo !is AppRoute.Main)
+    val mainParallaxFraction by animateFloatAsState(
+        targetValue = if (isCoveredBySubRoute) -GlasmioMotion.NavigationParallax else 0f,
+        animationSpec = GlasmioMotion.navFloatSpec(),
+        label = "mainParallax",
+    )
+
+    // Main 常驻保活在底层，Detail / Library / Login 以 iOS 27 临界阻尼滑入覆盖，返回 0ms 秒回原画面
+    Box(modifier = Modifier.fillMaxSize()) {
+        val backdropLayer = rememberGraphicsLayer()
+        var contentOriginInRoot by remember { mutableStateOf(Offset.Zero) }
+        AtmosphereBackground(
+            modifier = Modifier.graphicsLayer {
+                translationX = size.width * mainParallaxFraction
+            },
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .nestedScroll(tabScrollConnection),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .onGloballyPositioned { contentOriginInRoot = it.positionInRoot() }
+                        .drawWithContent {
+                            backdropLayer.record {
+                                this@drawWithContent.drawContent()
+                            }
+                            drawLayer(backdropLayer)
+                        },
+                ) {
+                    AnimatedContent(
+                        targetState = currentTab,
+                        transitionSpec = { GlasmioMotion.tabSwitchTransition() },
+                        label = "mainTabSwitch",
+                    ) { tab ->
+                    when (tab) {
+                        MainTab.HOME -> HomeScreen(
+                            session = session,
+                            repository = mediaRepository,
+                            isDark = isDark,
+                            scrollToTopSignal = scrollToTopSignal,
+                            refreshSignal = homeRefreshSignal,
+                            onToggleTheme = onToggleTheme,
+                            onOpenPlayer = { guid ->
+                                route = AppRoute.Player(targetGuid = guid, backTo = AppRoute.Main)
+                            },
+                            onRestartPlayer = { guid ->
+                                route = AppRoute.Player(targetGuid = guid, fromStart = true, backTo = AppRoute.Main)
+                            },
+                            onOpenDetail = { itemGuid ->
+                                route = AppRoute.Detail(itemGuid = itemGuid, backTo = AppRoute.Main)
+                            },
+                            onOpenLibrary = { libGuid, libName ->
+                                route = AppRoute.Library(guid = libGuid, name = libName)
+                            },
+                            onOpenLibraryFolder = { libGuid, libName, folder ->
+                                route = AppRoute.Library(
+                                    guid = libGuid,
+                                    name = libName,
+                                    initialFolder = folder,
+                                )
+                            },
+                            onOpenLogin = { route = AppRoute.Login },
+                            onJumpToDiscover = { currentTab = MainTab.DISCOVER },
+                        )
+
+                        MainTab.DISCOVER -> LibraryScreen(
+                            session = session,
+                            repository = mediaRepository,
+                            scrollToTopSignal = discoverScrollToTopSignal,
+                            refreshSignal = discoverRefreshSignal,
+                            onOpenDetail = { itemGuid ->
+                                route = AppRoute.Detail(itemGuid = itemGuid, backTo = AppRoute.Main)
+                            },
+                            onOpenDiscoverDetail = { seed ->
+                                route = AppRoute.Detail(
+                                    itemGuid = seed.guid,
+                                    seedItem = seed,
+                                    backTo = AppRoute.Main,
+                                )
+                            },
+                        )
+
+                        MainTab.PROFILE -> ProfileScreen(
+                            session = session,
+                            repository = mediaRepository,
+                            isDark = isDark,
+                            defaultShader = playerPrefs.defaultShader,
+                            autoAnimeShaderEnabled = playerPrefs.autoAnimeShaderEnabled,
+                            hwdecEnabled = playerPrefs.hwdecEnabled,
+                            onToggleTheme = onToggleTheme,
+                            onSelectShader = { preset ->
+                                val next = playerPrefs.copy(defaultShader = preset)
+                                playerPrefs = next
+                                prefStore.save(next)
+                                controller.applyShader(preset)
+                            },
+                            onToggleAutoAnimeShader = { enabled ->
+                                val next = playerPrefs.copy(autoAnimeShaderEnabled = enabled)
+                                playerPrefs = next
+                                prefStore.save(next)
+                            },
+                            onToggleHwdec = { enabled ->
+                                val next = playerPrefs.copy(hwdecEnabled = enabled)
+                                playerPrefs = next
+                                prefStore.save(next)
+                                controller.setHwdec(if (enabled) "mediacodec-copy" else "no")
+                            },
+                            onOpenLogin = { route = AppRoute.Login },
+                            onLogout = {
+                                onClearSession()
+                                currentTab = MainTab.HOME
+                            },
+                            onOpenPlayer = {
+                                route = AppRoute.Player(
+                                    targetGuid = null,
+                                    returnToDiagnosticsLab = true,
+                                    backTo = AppRoute.Main,
+                                )
+                            },
+                            onOpenDirectPlayer = { req ->
+                                route = AppRoute.Player(
+                                    targetGuid = null,
+                                    directRequest = req,
+                                    returnToDiagnosticsLab = true,
+                                    backTo = AppRoute.Main,
+                                )
+                            },
+                            reopenDiagnosticsLab = reopenDiagnosticsLab,
+                            onConsumeReopenDiagnosticsLab = { reopenDiagnosticsLab = false },
+                            onOpenDetail = { itemGuid ->
+                                route = AppRoute.Detail(itemGuid = itemGuid, backTo = AppRoute.Main)
+                            },
+                            onSubPageOpenChange = { profileSubPageOpen = it },
+                        )
+                    }
+                    }
+                }
+                // iPadOS / Apple TV+ 风格平板顶部唯一居中悬浮玻璃胶囊
+                val hideMainNav = (session == null && currentTab == MainTab.HOME) ||
+                    (!useTabletTopCapsule && currentTab == MainTab.PROFILE && profileSubPageOpen)
+                val selectOrRefreshTab: (MainTab) -> Unit = { clicked ->
+                    if (clicked == currentTab) {
+                        when (clicked) {
+                            MainTab.HOME -> {
+                                scrollToTopSignal++
+                                homeRefreshSignal++
+                            }
+                            MainTab.DISCOVER -> {
+                                discoverScrollToTopSignal++
+                                discoverRefreshSignal++
+                            }
+                            MainTab.PROFILE -> Unit
+                        }
+                    } else {
+                        currentTab = clicked
+                    }
+                    tabCollapsed = false
+                }
+
+                if (useTabletTopCapsule && !hideMainNav) {
+                    TabletTopCapsule(
+                        activeTab = currentTab,
+                        isDark = isDark,
+                        onHeroBackdrop = currentTab == MainTab.HOME,
+                        onSelectTab = selectOrRefreshTab,
+                        modifier = Modifier.align(Alignment.TopCenter),
+                    )
+                }
+
+                // 手机端：底部悬浮液态玻璃胶囊（平板模式下由上方居中悬浮玻璃胶囊替代）
+                AnimatedVisibility(
+                    visible = !hideMainNav && !useTabletTopCapsule,
+                    enter = GlasmioMotion.bottomBarEnter(),
+                    exit = GlasmioMotion.bottomBarExit(),
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                ) {
+                    BottomNavBar(
+                        currentTab = currentTab,
+                        collapsed = tabCollapsed,
+                        backdropLayer = backdropLayer,
+                        backdropOriginInRoot = contentOriginInRoot,
+                        onExpand = {
+                            tabCollapsed = false
+                            selectOrRefreshTab(currentTab)
+                        },
+                        onSelect = selectOrRefreshTab,
+                    )
+                }
+            }
+        }
+
+        val activeLibraryRoute: AppRoute.Library? = when (r) {
+            is AppRoute.Library -> r
+            is AppRoute.Detail -> r.backTo as? AppRoute.Library
+            is AppRoute.Player -> (r.backTo as? AppRoute.Library)
+                ?: ((r.backTo as? AppRoute.Detail)?.backTo as? AppRoute.Library)
+            else -> null
+        }
+
+        // 媒体库在进入作品详情页或播放器期间保持存活，返回时 0ms 原位恢复滚动位置与已加载分页
+        AnimatedVisibility(
+            visible = activeLibraryRoute != null && session != null,
+            enter = GlasmioMotion.pushEnter(),
+            exit = GlasmioMotion.popExit(),
+        ) {
+            val libRoute = activeLibraryRoute ?: lastLibraryRoute
+            if (libRoute != null && session != null) {
+                AtmosphereBackground {
+                    LibraryDetailScreen(
+                        libraryGuid = libRoute.guid,
+                        libraryName = libRoute.name,
+                        session = session,
+                        repository = mediaRepository,
+                        initialFolder = libRoute.initialFolder,
+                        isActive = r is AppRoute.Library,
+                        onBack = { route = AppRoute.Main },
+                        onOpenDetail = { itemGuid ->
+                            route = AppRoute.Detail(itemGuid = itemGuid, backTo = libRoute)
+                        },
+                        onOpenPlayer = { itemGuid ->
+                            route = AppRoute.Player(targetGuid = itemGuid, backTo = libRoute)
+                        },
+                    )
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = (r is AppRoute.Detail || (r is AppRoute.Player && r.backTo is AppRoute.Detail)) && session != null,
+            enter = GlasmioMotion.pushEnter(),
+            exit = GlasmioMotion.popExit(),
+        ) {
+            val detailRoute = (r as? AppRoute.Detail)
+                ?: ((r as? AppRoute.Player)?.backTo as? AppRoute.Detail)
+                ?: lastDetailRoute
+            if (detailRoute != null && session != null) {
+                AtmosphereBackground {
+                    DetailScreen(
+                        itemGuid = detailRoute.itemGuid,
+                        session = session,
+                        repository = mediaRepository,
+                        seedItem = detailRoute.seedItem,
+                        onBack = { route = detailRoute.backTo },
+                        onPlayGuid = { playGuid, epList, mediaGuid ->
+                            route = AppRoute.Player(
+                                targetGuid = playGuid,
+                                episodes = epList,
+                                preferredMediaGuid = mediaGuid,
+                                backTo = detailRoute,
+                            )
+                        },
+                        onPlayDirect = { req, onlineCtx ->
+                            route = AppRoute.Player(
+                                targetGuid = null,
+                                directRequest = req,
+                                onlinePlayContext = onlineCtx,
+                                backTo = detailRoute,
+                            )
+                        },
+                    )
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = r is AppRoute.Login || ((r is AppRoute.Library || r is AppRoute.Detail) && session == null),
+            enter = GlasmioMotion.pushEnter(),
+            exit = GlasmioMotion.popExit(),
+        ) {
+            LoginScreen(
+                apiClient = apiClient,
+                initialSession = session,
+                onLoginSuccess = { newSession ->
+                    onSaveSession(newSession)
+                    route = AppRoute.Main
+                },
+                onSkipToPlayer = { route = AppRoute.Main },
+            )
+        }
+
+        // 播放器作为最顶层覆盖层：全程保活底层主页 / 媒体库 / 详情页，起播淡入放大、返回平滑淡出 0ms 瞬回原位
+        AnimatedVisibility(
+            visible = r is AppRoute.Player,
+            enter = androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(220)) +
+                androidx.compose.animation.scaleIn(
+                    animationSpec = androidx.compose.animation.core.tween(240),
+                    initialScale = 0.96f,
+                ),
+            exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(180)),
+        ) {
+            val playerRoute = (r as? AppRoute.Player) ?: lastPlayerRoute
+            if (playerRoute != null) {
+                key(playerRoute.launchId) {
+                    FullPlayerScreen(
+                        controller = controller,
+                        session = session,
+                        repository = mediaRepository,
+                        initialGuid = playerRoute.targetGuid,
+                        initialEpisodes = playerRoute.episodes,
+                        preferredMediaGuid = playerRoute.preferredMediaGuid,
+                        fromStart = playerRoute.fromStart,
+                        directRequest = playerRoute.directRequest,
+                        onlinePlayContext = playerRoute.onlinePlayContext,
+                        defaultShader = playerPrefs.defaultShader,
+                        autoAnimeShaderEnabled = playerPrefs.autoAnimeShaderEnabled,
+                        isInPipMode = isInPipMode,
+                        onSubtitleScaleChanged = { scale ->
+                            val next = playerPrefs.copy(subtitleScale = scale)
+                            playerPrefs = next
+                            prefStore.save(next)
+                        },
+                        onProgressReported = { homeRefreshSignal++ },
+                        onBack = {
+                            if (playerRoute.returnToDiagnosticsLab) {
+                                reopenDiagnosticsLab = true
+                            }
+                            route = playerRoute.backTo
+                            if (playerRoute.backTo is AppRoute.Main) {
+                                homeRefreshSignal++
+                            }
+                        },
+                    )
+                }
+            }
+        }
+
+        var lastUpdatePrompt by remember { mutableStateOf<MobileReleaseResult?>(null) }
+        val activeUpdatePrompt = pendingUpdatePrompt
+        if (activeUpdatePrompt != null) {
+            lastUpdatePrompt = activeUpdatePrompt
+        }
+        AnimatedVisibility(
+            visible = activeUpdatePrompt != null && r !is AppRoute.Player,
+            enter = androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(220)) +
+                androidx.compose.animation.scaleIn(
+                    animationSpec = androidx.compose.animation.core.spring(
+                        dampingRatio = 0.82f,
+                        stiffness = 420f,
+                    ),
+                    initialScale = 0.92f,
+                ),
+            exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(170)) +
+                androidx.compose.animation.scaleOut(
+                    animationSpec = androidx.compose.animation.core.tween(170),
+                    targetScale = 0.95f,
+                ),
+        ) {
+            val promptRelease = activeUpdatePrompt ?: lastUpdatePrompt
+            if (promptRelease != null) {
+                MobileUpdatePromptDialog(
+                    release = promptRelease,
+                    backdropLayer = backdropLayer,
+                    backdropOriginInRoot = contentOriginInRoot,
+                    onIgnoreVersion = { ver ->
+                        MobileUpdateChecker.ignoreVersion(context, ver)
+                    },
+                    onDismiss = {
+                        pendingUpdatePrompt = null
+                    },
+                )
+            }
+        }
+    }
+}

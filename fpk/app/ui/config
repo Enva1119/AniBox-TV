@@ -1,0 +1,14 @@
+{
+  ".url": {
+    "anibox.Application": {
+      "title": "AniBox",
+      "icon": "images/fntv_v10_{0}.png",
+      "type": "url",
+      "protocol": "http",
+      "port": "22350",
+      "url": "/app/anibox/web/",
+      "allUsers": true,
+      "control": { "accessPerm": "editable" }
+    }
+  }
+}

@@ -1,0 +1,176 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+# 日志统一放 tests/logs/（仍兼容根目录遗留的 .devlog*.txt）
+tests/logs/
+.devlog*.txt
+
+# 本地 commit 回退锚点日志（对齐主仓库，纯本地不入库）
+本地commit/
+本地commit/*
+
+# tsc -b 增量构建产物（tsconfig.node 复合工程会发射 vite.config 的 js/d.ts）
+*.tsbuildinfo
+vite.config.js
+vite.config.d.ts
+.tmp-stage-*.mjs
+
+# ==== 入库规则（详见仓库 AGENTS.md）：以下一律不入库 ====
+# 密钥 / 凭据
+.secret.local
+.status-token.local
+.workers-url.local
+.tmdb-key.local
+*.pem
+*.key
+.env
+.env.*
+.wrangler/
+# 部署 / 运维脚手架与文档（内部资料）
+/bgm-mirror/
+/tmdb-mirror/
+/jav-mirror/
+/stats-server/
+/iptv-mirror/
+/inbox-mirror/
+# [lc-2358] Pixiv 图片镜像（与 tmdb/bgm 同一套 Cloudflare Worker 脚手架）
+/pixiv-mirror/
+# [trakt-mirror] Trakt API/OAuth 国内直连镜像（Cloudflare Worker 脚手架，不入库）
+/trakt-mirror/
+/RELEASE.md
+/release.cmd
+.release-dryrun.cmd
+.dryrun*.cmd
+# 构建产物输出目录（安装包，不入库）
+/release/
+# WebView2 离线安装包缓存（约 190~214MB，由 tools/fetch-webview2-offline.ps1 下载；
+# Tauri offlineInstaller 打包时也会自行下载到用户缓存，绝不入库）
+/src-tauri/webview2/
+/vendor/webview2/
+# 测试 / 验证脚本与一次性探针
+**/verify_*.js
+**/verify-*.js
+**/verify-*.mjs
+**/test-*.mjs
+*_test.go
+spike-*/
+# 测试 / 验证脚本统一目录
+tests/*test*
+tests/**/*test*
+tools/*test*
+# 测试产物 / 临时目录 / 一次性探针（tests/ 整体不入库，仅本地开发使用）
+/tests/
+/tests/artifacts/
+/tests/tmp/
+/tests/spikes/
+**/verify-*.cjs
+**/verify-*.py
+tests/*.exe
+# 本地状态 / 个人数据 / 工具目录
+.rea-*/
+.workbuddy/
+node_modules/
+nul
+on
+# 第三方运行时二进制 / 配置（mpv、proxy、potplayer 等）不入库
+/third_party/
+# fpk 只入库构建必需的 Go/TS 源码（fpk/src、fpk/scripts、fpk/tools、fpk/cmd、fpk/config 等）；
+# 以下为非源码 / 大图 / 内部报告 / 生成物，一律不入库
+/fpk/docs/
+/fpk/resource/
+/fpk/app/ui/images/
+# 打包 staging：tools/stage-bundle-resources.mjs 从 third_party 裁剪复制而来（含二进制/字体，不入库）
+/src-tauri/bundle-resources/
+# 自绘安装器构建产物（SetupUi.exe / www.zip / totalsize.txt 等，不入库）
+/src-tauri/installer/staged/
+# 自绘安装器的 NuGet 依赖二进制（WebView2 WPF/Core DLL，构建时还原，不入库）
+/src-tauri/installer/vendor/
+
+# 内置弹幕源 danmu_api：源码入库；运行时依赖/生成物不入库
+src-tauri/resources/danmu-api/node_modules/
+src-tauri/resources/danmu-api/config/.env
+src-tauri/resources/danmu-api/.cache/
+# 例外：.env.example 是随包默认配置（无真实凭据），必须入库（否则内置实例缺 SOURCE_ORDER 等默认项）
+!src-tauri/resources/danmu-api/config/.env.example
+# 迁移后的本地密钥目录：整个 secrets/ 与所有 *.local 一律不入库
+/secrets/
+*.local
+
+# ==== A 级止血：AI 规则 / 凭据 / 二进制 / 生成数据 / 设计稿 / 开发辅助脚本 ====
+# AI 助手规则与配置（个人化，不入库）
+/AGENTS.md
+/CLAUDE.md
+/GEMINI.md
+/.zcode/
+/.claude/
+/.cursor/
+/.codex/
+/.mcp.json
+# 内置凭证的密文常量（含弹弹play AppID/Secret，任何形态都不入库）
+/fpk/src/go/internal/secret/builtin.go
+# 运行时二进制：potctl.exe（第三方提供，构建前本地放置 / 从第三方下载）
+/src-tauri/resources/potctl.exe
+# 生成数据（CI / 运行时写入，不入库）
+/docs/wiki/test-index.json
+/docs/wiki/update-check.json
+# 设计稿（本地素材，不入库）
+/design/
+/docs/design/
+/mirrors/
+# 开发辅助脚本（仅本机调试用；构建必需脚本 build-installer.ps1 / build-setup-ui.mjs /
+# stage-bundle-resources.mjs 保留入库）
+/tools/dev-run.ps1
+/tools/dev-diag.ps1
+/tools/dev-console.ps1
+/tools/ensure-webview2.ps1
+/tools/fetch-webview2-offline.ps1
+# 产物：fpk 安装包与用户脚本（构建生成，不入库）
+*.fpk
+*.user.js
+# 例外：注入载荷是构建必需的源码，保留入库
+!fpk/src/go/internal/inject/payload/fntv-plus.user.js
+
+# 演示原视频与临时缓存不入库（README 仅引用转换后的 .gif）
+/docs/GIF/*.mp4
+/fpk-webapp-nm-stash/
+**/__pycache__/
+
+# 本地打包 GUI / WebView2 / 开发启动脚本、双锁文件与旧生成清单（不入 GitHub）
+/打包GUI.cmd
+/安装WebView2.cmd
+/dev.cmd
+/pnpm-lock.yaml
+/pnpm-workspace.yaml
+/tools/packager-gui.ps1
+/tools/packager-web.html
+/tools/packager-web.ps1
+/tools/packager/
+/AniBox-logo.png
+
+# Microsoft Store MSIX 本地配置、staging 与证书产物（不入库）
+/src-tauri/msix/store-config.local.json
+/src-tauri/msix/staged/
+*.msix
+*.cer
+*.pfx

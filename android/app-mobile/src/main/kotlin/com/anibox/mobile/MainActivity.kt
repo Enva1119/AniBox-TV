@@ -1,0 +1,261 @@
+package com.anibox.mobile
+
+import android.content.BroadcastReceiver
+import android.content.ComponentCallbacks2
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.res.Configuration
+import android.os.Build
+import android.os.Bundle
+import androidx.core.content.ContextCompat
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.core.view.WindowCompat
+import com.anibox.core.network.FnApiClient
+import com.anibox.core.network.FnAuthxCredentials
+import com.anibox.core.network.FnMediaRepository
+import com.anibox.core.player.MpvPlayerController
+import com.anibox.mobile.auth.SessionStore
+import com.anibox.mobile.tvbox.SpiderDialogGuard
+import com.anibox.mobile.ui.AppShell
+import com.anibox.mobile.ui.components.FnImageMemoryCache
+import com.anibox.mobile.ui.components.LaunchSplashOverlay
+import com.anibox.mobile.ui.player.PlayerPipHelper
+import com.anibox.mobile.ui.theme.AniBoxTheme
+import com.anibox.mobile.ui.theme.LocalThemeTransitionController
+import com.anibox.mobile.ui.theme.ProvideAniBoxLayout
+import com.anibox.mobile.ui.theme.ThemePreferenceStore
+import com.anibox.mobile.ui.theme.ThemeTransitionHost
+
+class MainActivity : ComponentActivity() {
+    private lateinit var playerController: MpvPlayerController
+    private lateinit var sessionStore: SessionStore
+    private lateinit var themeStore: ThemePreferenceStore
+    private lateinit var apiClient: FnApiClient
+    private lateinit var mediaRepository: FnMediaRepository
+
+    private var isInPipMode by mutableStateOf(false)
+    @Volatile
+    private var isPlayerActive: Boolean = false
+
+    private val pipControlReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (!PlayerPipHelper.isValidControlIntent(intent)) return
+            if (!::playerController.isInitialized) return
+            when (intent?.getIntExtra(PlayerPipHelper.EXTRA_CONTROL_TYPE, -1)) {
+                PlayerPipHelper.CONTROL_PLAY_PAUSE -> {
+                    playerController.togglePause()
+                    val s = playerController.state.value
+                    PlayerPipHelper.updateParamsSafely(
+                        activity = this@MainActivity,
+                        videoWidth = s.videoWidth,
+                        videoHeight = s.videoHeight,
+                        isPlaying = s.isPlaying,
+                        autoEnter = s.isPlaying,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun initEdgeToEdge() {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.auto(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT,
+            ),
+        )
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Android 12+ 系统冷启动首帧就绪后立即无缝交接给 Compose 优雅品牌启动层，消除双闪屏
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            splashScreen.setOnExitAnimationListener { splashView ->
+                splashView.remove()
+            }
+        }
+        sessionStore = SessionStore(this)
+        themeStore = ThemePreferenceStore(this)
+        initEdgeToEdge()
+        apiClient = FnApiClient(
+            FnAuthxCredentials(
+                apiKey = BuildConfig.FN_AUTHX_KEY,
+                apiSecret = BuildConfig.FN_AUTHX_SECRET,
+            )
+        )
+        mediaRepository = FnMediaRepository(
+            apiClient = apiClient,
+            bgmSecret = BuildConfig.FNTV_BGM_SECRET,
+            cacheDir = applicationContext.cacheDir,
+        )
+        playerController = MpvPlayerController(context = this, isTv = false)
+        // PiP RemoteAction 由 SystemUI 跨进程触发，必须使用 RECEIVER_EXPORTED（内部通过随机 nonce 校验来源）
+        ContextCompat.registerReceiver(
+            this,
+            pipControlReceiver,
+            IntentFilter(PlayerPipHelper.ACTION_PIP_CONTROL),
+            ContextCompat.RECEIVER_EXPORTED,
+        )
+
+        setContent {
+            var session by remember { mutableStateOf(sessionStore.load()) }
+            var isDark by remember { mutableStateOf(themeStore.loadDarkTheme()) }
+
+            ProvideAniBoxLayout {
+                ThemeTransitionHost(
+                    isDark = isDark,
+                    onCommitThemeToggle = {
+                        val next = !isDark
+                        isDark = next
+                        themeStore.saveDarkTheme(next)
+                    },
+                ) {
+                    val themeTransitionController = LocalThemeTransitionController.current
+                    AniBoxTheme(darkTheme = isDark) {
+                    var showLaunchSplash by remember { mutableStateOf(true) }
+                    var contentReveal by remember { mutableStateOf(false) }
+                    val contentScale by animateFloatAsState(
+                        targetValue = if (contentReveal) 1f else 0.965f,
+                        animationSpec = tween(360, easing = FastOutSlowInEasing),
+                        label = "launch_content_scale",
+                    )
+                    val contentAlpha by animateFloatAsState(
+                        targetValue = if (contentReveal) 1f else 0.72f,
+                        animationSpec = tween(340, easing = FastOutSlowInEasing),
+                        label = "launch_content_alpha",
+                    )
+
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    if (showLaunchSplash) {
+                                        scaleX = contentScale
+                                        scaleY = contentScale
+                                        alpha = contentAlpha
+                                    }
+                                },
+                        ) {
+                            AppShell(
+                                controller = playerController,
+                                apiClient = apiClient,
+                                mediaRepository = mediaRepository,
+                                session = session,
+                                isDark = isDark,
+                                isInPipMode = isInPipMode,
+                                onPlayerActiveChanged = { active ->
+                                    isPlayerActive = active
+                                    if (!active) {
+                                        PlayerPipHelper.disableAutoEnter(this@MainActivity)
+                                    }
+                                },
+                                onToggleTheme = {
+                                    themeTransitionController?.toggle() ?: run {
+                                        val next = !isDark
+                                        isDark = next
+                                        themeStore.saveDarkTheme(next)
+                                    }
+                                },
+                                onSaveSession = { newSession ->
+                                    sessionStore.save(newSession)
+                                    session = newSession
+                                },
+                                onClearSession = {
+                                    sessionStore.clear()
+                                    session = null
+                                },
+                            )
+                        }
+
+                        if (showLaunchSplash) {
+                            LaunchSplashOverlay(
+                                onExitStarted = { contentReveal = true },
+                                onFinished = { showLaunchSplash = false },
+                            )
+                        }
+                    }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) {
+            SpiderDialogGuard.dismissSpamDialogsIfAny(this)
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipMode = isInPictureInPictureMode
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // Android 8~11 手动在 onUserLeaveHint 自动进入画中画（Android 12+ 由 setAutoEnterEnabled 系统无缝接管）
+        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.O until Build.VERSION_CODES.S &&
+            isPlayerActive &&
+            !isInPictureInPictureMode &&
+            ::playerController.isInitialized
+        ) {
+            val s = playerController.state.value
+            if (s.isPlaying) {
+                PlayerPipHelper.enterPipSafely(
+                    activity = this,
+                    videoWidth = s.videoWidth,
+                    videoHeight = s.videoHeight,
+                    isPlaying = true,
+                )
+            }
+        }
+    }
+
+    override fun onStop() {
+        if (!isInPictureInPictureMode && ::playerController.isInitialized) {
+            playerController.pause()
+        }
+        super.onStop()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> FnImageMemoryCache.clear()
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> FnImageMemoryCache.trimHalf()
+        }
+    }
+
+    override fun onDestroy() {
+        runCatching { unregisterReceiver(pipControlReceiver) }
+        playerController.destroy()
+        super.onDestroy()
+    }
+}

@@ -1,0 +1,129 @@
+[package]
+name = "anibox"
+version = "4.7.0"
+description = "AniBox —— 飞牛影视（fnOS）桌面客户端"
+authors = ["AniBox"]
+edition = "2024"
+license = "AGPL-3.0"
+repository = "https://github.com/FNOSP/AniBox"
+homepage = "https://github.com/FNOSP/AniBox"
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "anibox_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+default = []
+# Microsoft Store 商店纯净版：屏蔽自更新与热补丁、裁掉成人与内置第三方资源源，保留网盘与核心播放能力
+store = []
+
+[dependencies]
+# [lc-1435] tray-icon：系统托盘（隐藏到托盘 / 托盘退出）
+# [lc-2631] unstable：`Window::add_child` 原生子 webview —— 资源页站点要在**软件内**打开
+#   （用户明确要求「不要开新窗口」）。这是 Tauri 里唯一能做到「内嵌第三方站点」的能力，
+#   等价于 Electron 的 `<webview>`（BoxPlayer 的 ShareSiteRight.vue 就用那个）。
+#   iframe 走不通：实测 93 个站点里 3 个带 X-Frame-Options/CSP frame-ancestors 硬禁，
+#   且 36 个站点在 curl 下失败但 WebView2 里能正常加载（WAF 只挡非浏览器 UA）。
+tauri = { version = "2", features = ["tray-icon", "unstable"] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+# [lc-2151] 单实例：Windows 命名互斥体 + WM_COPYDATA 唤起已运行的窗口。
+# 为什么必须加：此前完全没有单实例保护，点几次图标就起几个完整进程，每个都停在上次
+# 那个页面（首页/详情页），并且共用同一份 config.json 与同一个 WebView2 profile ——
+# 后起的实例会把先起的实例的登录态/缓存踩掉，用户看到的就是「后台同时跑多个程序」。
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "process", "fs"] }
+# [lc-2634] gzip/brotli：资源搜索的上游响应 76KB → 压缩后 14KB，实测 5.3s → 2.0s
+# （api.boxplayer.cc 返回 Content-Encoding: br，reqwest 不带这两个 feature 就不解压也不协商）
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "multipart", "gzip", "brotli"] }
+# [lc-1811] 云盘续签代理：bytes_stream 流式转发（futures-util 是 reqwest stream 的传递依赖，显式声明零新增）
+futures-util = { version = "0.3", default-features = false }
+md5 = "0.7"
+rand = "0.9"
+urlencoding = "2"
+# [lc-119] Bangumi 镜像准入签名：内层 hex(sha256(body)) + 外层 base64(sha256(...))
+# （与 Fntv-Plus/bgm-mirror/worker.js verify 对齐；两 crate 版本已在 Cargo.lock 中，无新增传递依赖）
+sha1 = "0.10"
+sha2 = "0.10"
+base64 = "0.22"
+# [lc-2081] 短剧封面 HEIC→JPEG 转码的编码端（解码走随包 libde265 DLL，见 heic.rs）
+# [lc-2442] 社区图片上传：+gif/bmp/tiff（解码用户上传的动图/位图；AVIF 明确不支持，
+#   引它要加 C 依赖 ravif）。webp/png/jpeg 此前已有。
+image = { version = "0.25", default-features = false, features = ["jpeg", "webp", "png", "gif", "bmp", "tiff"] }
+# [访问码加密] config.json 的 access_code 落盘为 AES-256-GCM 密文（enc:v1:<base64>）。
+# 只新增 aes-gcm 一个 crate（aes/ghash/aead 均为轻量纯 Rust 实现），不引入重型依赖。
+aes-gcm = "0.10"
+# [upgrade-3.9] 旧 Electron 版访问码/密码是 AES-256-CBC(hex)，迁移时需解密后重加密为 GCM。
+# `aes` 本就是 aes-gcm 的传递依赖（Cargo.lock 已有 0.8.4），这里只是把它提升为直接依赖。
+aes = "0.8"
+# [lc-2109] 剧果等站源封面是 AES-128-CBC / XOR 混淆的二进制，解码需 CBC 模式包装
+cbc = { version = "0.1", features = ["alloc"] }
+# [lc-2616] 阿里云盘桌面 OAuth 的**设备签名**：open API 请求必须带
+# `x-device-id` + `x-signature`（secp256k1 预哈希签名 + "01" 后缀）。这是 2024 后
+# 网页扫码通道（passport.aliyundrive.com 那套）失效后唯一可用的登录/取流路径。
+# 纯 Rust 实现，无 C 依赖（ecdsa feature 提供 SigningKey / sign_prehash）。
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+# [lc-1500] 在线资源（Kazumi 规则源）：HTML 解析 + URL 拼接 + 直链正则
+scraper = "0.23"
+ego-tree = "0.10"
+url = "2"
+regex = "1"
+# [bili-qr] 二维码本地渲染（只开 svg feature，避免引入 image 依赖树）
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+# [lc-1436] Win32_System_Registry：开机自启写 HKCU\...\Run（不加 Win32_Security 则 RegCreateKeyExW 的
+# SECURITY_ATTRIBUTES 参数类型不存在，编译不过）
+# [lc-1599] Win32_System_SystemInformation：反馈日志环境块取**本地时间**（GetLocalTime）。
+# 同 crate 加 feature（不新增任何依赖），模块本身只依赖已启用的 Foundation。
+# [lc-1900] 追加三个 feature（仍是同一 crate，无新增依赖）：
+#   Win32_System_Threading：OpenProcess / GetExitCodeProcess / TerminateProcess（替代 tasklist·taskkill）
+#   Win32_System_JobObjects：KILL_ON_JOB_CLOSE 句柄守卫（应用无论怎么退出都不留 mpv 孤儿）
+#   Win32_System_Diagnostics_ToolHelp：按映像名枚举进程（替代 taskkill /IM）
+# [lc-2233] 追加 Win32_Storage_FileSystem + Win32_System_Pipes（仍是同一 crate）：
+#   PeekNamedPipe 门控读 mpv IPC —— 同步管道句柄上挂起的 ReadFile 会阻塞同句柄的
+#   WriteFile，播完停帧（事件流静止）时我们下发的命令会一直卡到用户碰一下窗口。
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Devices_Display", "Win32_Graphics_Dwm", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Registry", "Win32_Security", "Win32_System_SystemInformation", "Win32_System_Time", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Pipes", "Win32_Storage_FileSystem"] }
+# [title] 展示标题繁 → 简（仅 mpv/#EXTINF/PotPlayer 标题，不碰匹配元数据）。
+# zhconv：纯 Rust、编译期内嵌 MediaWiki/OpenCC 转换表，运行时零网络；许可证
+# GPL-2.0-or-later 可并入本项目 AGPL-3.0（"or later"）。
+# 关掉默认的 compress（避免引入 zstd(C)/ruzstd），只编 mediawiki-hans 一张表，
+# 内嵌数据约 1.2 MiB（实测 ZH_TO_HANS.daac 1.14 MiB + 词表 40 KiB）。
+zhconv = { version = "0.4", default-features = false, features = ["mediawiki-hans"] }
+# [gamepad] 全局手柄：显式选择 XInput 后端。
+# - WGI（Windows.Gaming.Input，gilrs 的默认 feature）只有在进程拥有**前台焦点窗口**时才产出事件；
+#   本应用的核心场景是 mpv/PotPlayer 在前台、AniBox 在后台，WGI 会「显示已连接但按键无输入」。
+# - XInput（XUSB）不要求焦点，后台可稳定读取，覆盖 Xbox 360 / Xbox One / Xbox Series 手柄。
+# - WGI 与 xinput 两个 feature 互斥（gilrs-core 里同时开会 compile_error），因此必须关掉默认 feature。
+# - 兼容性限制：XInput 后端只识别 XInput 设备，DS4 / Switch Pro 等非 XInput 设备不在覆盖范围。
+gilrs = { version = "0.11", default-features = false, features = ["xinput"] }
+nvapi-sys = "0.1.3"
+libloading = "0.9.0"
+# [lc-2244] AI 增强组件解压改为**进程内**（原先外调 `pwsh Expand-Archive`）。
+# pwsh 是 PowerShell 7，Windows 不自带（系统只带 5.1 的 powershell.exe）——干净机器上
+# `Command::new("pwsh")` 直接 ENOENT，用户看到的就是「启动解压失败: program not found」。
+# 改用 zip crate 后解压不依赖任何外部进程。
+#   · 必须用聚合 feature `deflate`，不能只开 `deflate-flate2`：后者的定义只有
+#     `_deflate-any`，**不会激活 zip 自己的 flate2 可选依赖**（在自己 crate 里直接
+#     声明 flate2 也无效——Cargo 的可选依赖只能由所属 crate 的 feature 打开），
+#     结果 zip 编译报 "cannot find module flate2"。`deflate` = `flate2/rust_backend`
+#     （纯 Rust miniz_oxide，无 C 依赖、跨平台一致）+ `deflate-flate2`。
+#   · 副作用：它还会带上 `zopfli`（压缩器）。我们只解压、从不写 zip，这部分是死代码，
+#     release 下被 LTO 消掉；比另一条路 `deflate-zlib` 干净得多——那条会引入
+#     libz-sys（C 代码，Windows/mac/Linux 三平台都要能编过）。
+zip = { version = "2.6.1", default-features = false, features = ["deflate"] }
+
+# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
+

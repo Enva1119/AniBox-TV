@@ -1,0 +1,910 @@
+package com.anibox.mobile.ui.profile
+
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.Feedback
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.PersonOutline
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
+import androidx.compose.ui.unit.sp
+import com.anibox.mobile.ui.components.liquidGlassSurface
+import com.anibox.mobile.ui.library.rememberDiscoverHeaderNestedScroll
+import com.anibox.mobile.ui.theme.GlasmioMotion
+import com.anibox.core.model.FnMediaItem
+import com.anibox.core.model.FnSession
+import com.anibox.core.model.PlaybackRequest
+import com.anibox.core.model.ShaderPreset
+import com.anibox.core.network.AniBoxAccountClient
+import com.anibox.core.network.FnMediaRepository
+import com.anibox.mobile.BuildConfig
+import com.anibox.mobile.auth.PrivacyNoticeDialog
+import com.anibox.mobile.ui.library.BgmSessionPrefs
+import com.anibox.mobile.ui.library.TraktSessionPrefs
+import com.anibox.mobile.ui.player.DanmakuConfigStore
+import com.anibox.mobile.ui.theme.AniBoxColors
+import com.anibox.mobile.ui.theme.LocalAniBoxLayout
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private const val GITHUB_REPO_URL = "https://github.com/FNOSP/AniBox"
+private const val OFFICIAL_SITE_URL = "https://690075.xyz"
+
+private data class SettingsRowSpec(
+    val title: String,
+    val keywords: String = "",
+    val subtitle: String? = null,
+    val trailingText: String? = null,
+    val icon: ImageVector,
+    val iconBgColor: Color,
+    val showAlertDot: Boolean = false,
+    val onClick: () -> Unit,
+)
+
+/**
+ * 「我的」个人中心与设置页（系统设置分组大圆角卡片风格）：
+ * - 浅灰/深灰柔和底面 + 纯白/深灰大圆角分组卡 + 实心彩底圆角图标
+ * - 顶部大标题 + 实时搜索设置项胶囊栏
+ * - 分组依次为：版本提醒（有更新时）、账号与记录、媒体与体验、反馈与支持、开源与官网
+ */
+@Composable
+fun ProfileScreen(
+    session: FnSession?,
+    repository: FnMediaRepository? = null,
+    isDark: Boolean,
+    defaultShader: ShaderPreset,
+    autoAnimeShaderEnabled: Boolean = true,
+    hwdecEnabled: Boolean,
+    onToggleTheme: () -> Unit,
+    onSelectShader: (ShaderPreset) -> Unit,
+    onToggleAutoAnimeShader: (Boolean) -> Unit = {},
+    onToggleHwdec: (Boolean) -> Unit,
+    onOpenLogin: () -> Unit,
+    onLogout: () -> Unit,
+    onOpenPlayer: () -> Unit,
+    onOpenDirectPlayer: (PlaybackRequest) -> Unit = {},
+    reopenDiagnosticsLab: Boolean = false,
+    onConsumeReopenDiagnosticsLab: () -> Unit = {},
+    onOpenDetail: (String) -> Unit = {},
+    onSubPageOpenChange: (Boolean) -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val palette = AniBoxColors.palette
+    val scope = rememberCoroutineScope()
+
+    val danmakuStore = remember(context) { DanmakuConfigStore(context) }
+    val danmakuSourceStore = remember(context) { DanmakuSourceStore(context) }
+    val accountStore = remember(context) { AniBoxAccountStore(context) }
+    val accountClient = remember { AniBoxAccountClient(bgmSecret = BuildConfig.FNTV_BGM_SECRET) }
+    val historyStore = remember(context) { WatchHistoryStore(context) }
+    val feedbackStore = remember(context) { FeedbackLocalStore(context) }
+    val traktPrefs = remember(context) { TraktSessionPrefs(context) }
+    val bgmPrefs = remember(context) { BgmSessionPrefs(context) }
+
+    var searchQuery by remember { mutableStateOf("") }
+    var aniboxAccount by remember { mutableStateOf(accountStore.load()) }
+    var danmakuConfig by remember { mutableStateOf(danmakuStore.load()) }
+    var danmakuSources by remember { mutableStateOf(danmakuSourceStore.load()) }
+    var watchHistory by remember { mutableStateOf<List<FnMediaItem>>(emptyList()) }
+    var historyLoading by remember { mutableStateOf(false) }
+    var watchRatings by remember { mutableStateOf(historyStore.loadAllRatings()) }
+    var feedbackCount by remember { mutableIntStateOf(feedbackStore.loadTickets().size) }
+    var updateResult by remember { mutableStateOf(MobileUpdateChecker.loadCached(context)) }
+    var cacheBytes by remember { mutableLongStateOf(0L) }
+    var cacheClearedHint by remember { mutableStateOf<String?>(null) }
+
+    var showFnAccountPage by remember { mutableStateOf(false) }
+    var showAccountDialog by remember { mutableStateOf(false) }
+    var showHistoryDialog by remember { mutableStateOf(false) }
+    var showRatingDisplayDialog by remember { mutableStateOf(false) }
+    val ratingDisplayConfig by RatingDisplayPrefStore.observe(context).collectAsState()
+    var showPlatformDialog by remember { mutableStateOf(false) }
+    var showTvboxDialog by remember { mutableStateOf(false) }
+    val tvboxState by TvboxSourceStore.observe(context).collectAsState()
+    var showDanmakuDialog by remember { mutableStateOf(false) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
+    var showDiagnosticsLab by remember { mutableStateOf(false) }
+    LaunchedEffect(reopenDiagnosticsLab) {
+        if (reopenDiagnosticsLab) {
+            showDiagnosticsLab = true
+            onConsumeReopenDiagnosticsLab()
+        }
+    }
+    var showShaderDialog by remember { mutableStateOf(false) }
+    var showFeedbackDialog by remember { mutableStateOf(false) }
+    var showSponsorDialog by remember { mutableStateOf(false) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
+    var showPrivacyDialog by remember { mutableStateOf(false) }
+    var showAboutDialog by remember { mutableStateOf(false) }
+
+    val hasAnySubPageOpen = showFnAccountPage || showAccountDialog || showHistoryDialog || showRatingDisplayDialog ||
+        showPlatformDialog || showTvboxDialog || showDanmakuDialog || showSettingsDialog ||
+        showDiagnosticsLab || showShaderDialog || showFeedbackDialog ||
+        showSponsorDialog || showUpdateDialog || showPrivacyDialog || showAboutDialog
+    LaunchedEffect(hasAnySubPageOpen) {
+        onSubPageOpenChange(hasAnySubPageOpen)
+    }
+
+    fun reloadWatchHistory() {
+        val s = session ?: return
+        val repo = repository ?: return
+        historyLoading = true
+        scope.launch {
+            watchHistory = runCatching { repo.fetchWatchHistory(s) }.getOrDefault(emptyList())
+            historyLoading = false
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        cacheBytes = withContext(Dispatchers.IO) {
+            computeDirSizeBytes(context.cacheDir)
+        }
+        MobileUpdateChecker.check(context, force = false).onSuccess { updateResult = it }
+    }
+
+    LaunchedEffect(session?.token, session?.server) {
+        if (session != null && repository != null) {
+            reloadWatchHistory()
+        } else {
+            watchHistory = emptyList()
+        }
+    }
+
+    val traktConnected = !traktPrefs.load()?.accessToken.isNullOrBlank()
+    val bgmBound = bgmPrefs.load().token.isNotBlank()
+    val platformStatus = when {
+        traktConnected && bgmBound -> "双平台"
+        traktConnected -> "Trakt"
+        bgmBound -> "Bangumi"
+        else -> "未配置"
+    }
+
+    val accountStatus = aniboxAccount?.nick?.takeIf { it.isNotBlank() } ?: "未登录"
+    val historyStatus = when {
+        session == null -> "未连接"
+        historyLoading -> "同步中"
+        watchHistory.isNotEmpty() -> "${watchHistory.size} 部"
+        else -> "暂无"
+    }
+    val tvboxEnabledCount = tvboxState.vodSources.count { it.enabled }
+    val tvboxStatus = when {
+        !tvboxState.panelEnabled -> "已关闭"
+        tvboxEnabledCount > 0 -> "$tvboxEnabledCount 个源"
+        tvboxState.vodSources.isNotEmpty() -> "未勾选"
+        else -> "未配置"
+    }
+    val enabledCustomDanmakuCount = danmakuSources.customSources.count { it.enabled && it.baseUrl.isNotBlank() }
+    val danmakuStatus = if (!danmakuConfig.enabled) {
+        "已关闭"
+    } else {
+        buildList {
+            if (danmakuSources.biliLoggedIn) add("B站")
+            if (enabledCustomDanmakuCount > 0) add("自建 $enabledCustomDanmakuCount")
+            add(if (danmakuSources.useCustomDandanplay) "自定义弹弹" else "内置弹弹")
+        }.joinToString(" / ")
+    }
+    val settingsStatus = if (defaultShader != ShaderPreset.OFF) defaultShader.displayName else "默认"
+    val hasMobileUpdate = updateResult?.hasUpdate == true
+    val updateStatus = if (hasMobileUpdate) "有新版本" else "v${BuildConfig.VERSION_NAME}"
+
+    val accountGroupRows = listOf(
+        SettingsRowSpec(
+            title = "社区账号",
+            keywords = "account login 社区 登录",
+            trailingText = accountStatus,
+            icon = Icons.Rounded.PersonOutline,
+            iconBgColor = Color(0xFF3E63DD),
+            onClick = { showAccountDialog = true },
+        ),
+        SettingsRowSpec(
+            title = "观影记录",
+            keywords = "history watch 历史 观看 进度",
+            trailingText = historyStatus,
+            icon = Icons.Rounded.History,
+            iconBgColor = Color(0xFF0090FF),
+            onClick = { if (session == null) onOpenLogin() else showHistoryDialog = true },
+        ),
+        SettingsRowSpec(
+            title = "外观主题",
+            keywords = "theme dark light 深色 浅色 夜间 护眼",
+            trailingText = if (isDark) "深色" else "浅色",
+            icon = if (isDark) Icons.Rounded.DarkMode else Icons.Rounded.LightMode,
+            iconBgColor = Color(0xFF00A2C7),
+            onClick = onToggleTheme,
+        ),
+    )
+
+    val mediaGroupRows = listOf(
+        SettingsRowSpec(
+            title = "在线源",
+            keywords = "tvbox webrs maccms t4 xml 在线源 采集 订阅 爬虫",
+            trailingText = tvboxStatus,
+            icon = Icons.Rounded.Public,
+            iconBgColor = Color(0xFF0090FF),
+            onClick = { showTvboxDialog = true },
+        ),
+        SettingsRowSpec(
+            title = "平台同步",
+            keywords = "trakt bgm bangumi 同步 追番",
+            trailingText = platformStatus,
+            icon = Icons.Rounded.Sync,
+            iconBgColor = Color(0xFF30A46C),
+            onClick = { showPlatformDialog = true },
+        ),
+        SettingsRowSpec(
+            title = "弹幕与源",
+            keywords = "danmaku bilibili dandanplay 弹幕 弹弹",
+            trailingText = danmakuStatus,
+            icon = Icons.Rounded.ChatBubbleOutline,
+            iconBgColor = Color(0xFFF76B15),
+            onClick = { showDanmakuDialog = true },
+        ),
+        SettingsRowSpec(
+            title = "应用设置",
+            keywords = "settings player shader hwdec cache 播放 着色器 硬解 缓存 评分 诊断 关于",
+            trailingText = settingsStatus,
+            icon = Icons.Rounded.Settings,
+            iconBgColor = Color(0xFF6E56CF),
+            onClick = { showSettingsDialog = true },
+        ),
+    )
+
+    val supportGroupRows = listOf(
+        SettingsRowSpec(
+            title = "问题反馈",
+            keywords = "feedback bug 反馈 建议 工单",
+            trailingText = if (feedbackCount > 0) "$feedbackCount 条" else null,
+            icon = Icons.Rounded.Feedback,
+            iconBgColor = Color(0xFF12A594),
+            onClick = { showFeedbackDialog = true },
+        ),
+        SettingsRowSpec(
+            title = "赞赏支持",
+            keywords = "sponsor donate 赞赏 发电 捐赠",
+            icon = Icons.Rounded.Favorite,
+            iconBgColor = Color(0xFFE93D82),
+            onClick = { showSponsorDialog = true },
+        ),
+        SettingsRowSpec(
+            title = "检查更新",
+            keywords = "update version 更新 版本",
+            trailingText = updateStatus,
+            icon = Icons.Rounded.SystemUpdate,
+            iconBgColor = Color(0xFF0090FF),
+            showAlertDot = hasMobileUpdate,
+            onClick = { showUpdateDialog = true },
+        ),
+        SettingsRowSpec(
+            title = "隐私说明",
+            keywords = "privacy 隐私 权限 本地",
+            icon = Icons.Rounded.VerifiedUser,
+            iconBgColor = Color(0xFF687076),
+            onClick = { showPrivacyDialog = true },
+        ),
+    )
+
+    val linkGroupRows = listOf(
+        SettingsRowSpec(
+            title = "GitHub 星标",
+            keywords = "github repo 开源 源码",
+            trailingText = "FNOSP/AniBox",
+            icon = Icons.Rounded.Star,
+            iconBgColor = Color(0xFFE59400),
+            onClick = {
+                runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(GITHUB_REPO_URL)))
+                }
+            },
+        ),
+        SettingsRowSpec(
+            title = "AniBox 官网",
+            keywords = "website 官网 主页",
+            trailingText = "690075.xyz",
+            icon = Icons.Rounded.Language,
+            iconBgColor = Color(0xFF3E63DD),
+            onClick = {
+                runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(OFFICIAL_SITE_URL)))
+                }
+            },
+        ),
+    )
+
+    val trimmedQuery = searchQuery.trim().lowercase()
+    val isSearching = trimmedQuery.isNotEmpty()
+    val filteredRows = remember(
+        trimmedQuery,
+        accountGroupRows,
+        mediaGroupRows,
+        supportGroupRows,
+        linkGroupRows,
+    ) {
+        if (trimmedQuery.isEmpty()) {
+            emptyList()
+        } else {
+            (accountGroupRows + mediaGroupRows + supportGroupRows + linkGroupRows).filter { row ->
+                row.title.lowercase().contains(trimmedQuery) ||
+                    row.keywords.lowercase().contains(trimmedQuery) ||
+                    row.trailingText.orEmpty().lowercase().contains(trimmedQuery)
+            }
+        }
+    }
+
+    val pageBg = if (palette.isDark) Color(0xFF0F1218) else Color(0xFFF4F5F7)
+    var headerCollapsed by remember { mutableStateOf(false) }
+    val headerNestedScroll = rememberDiscoverHeaderNestedScroll(
+        collapsed = headerCollapsed,
+        onCollapsedChange = { headerCollapsed = it },
+    )
+    val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val layoutForInset = LocalAniBoxLayout.current
+    val headerTopInset = statusTop + 114.dp
+
+    val subPageParallax by animateFloatAsState(
+        targetValue = if (hasAnySubPageOpen) -GlasmioMotion.NavigationParallax else 0f,
+        animationSpec = GlasmioMotion.navFloatSpec(),
+        label = "profileSubPageParallax",
+    )
+
+    Box(modifier = modifier.fillMaxSize()) {
+        if (layoutForInset.isTablet) {
+            TabletProfileSplitScreen(
+                session = session,
+                isDark = isDark,
+                accountStatus = accountStatus,
+                historyStatus = historyStatus,
+                tvboxStatus = tvboxStatus,
+                platformStatus = platformStatus,
+                danmakuStatus = danmakuStatus,
+                settingsStatus = settingsStatus,
+                feedbackCount = feedbackCount,
+                updateStatus = updateStatus,
+                hasMobileUpdate = hasMobileUpdate,
+                onToggleTheme = onToggleTheme,
+                onOpenLogin = onOpenLogin,
+                renderPane = { pane ->
+                    when (pane) {
+                        TabletProfilePane.FN_ACCOUNT -> session?.let { activeSession ->
+                            FnAccountDetailPage(
+                                session = activeSession,
+                                onSwitchServer = onOpenLogin,
+                                onLogout = onLogout,
+                                onDismiss = {},
+                            )
+                        }
+                        TabletProfilePane.HISTORY -> WatchHistoryDialog(
+                            items = watchHistory,
+                            loading = historyLoading,
+                            session = session,
+                            repository = repository,
+                            ratings = watchRatings,
+                            onRefresh = { reloadWatchHistory() },
+                            onSaveRating = { guid, entry ->
+                                historyStore.saveRating(guid, entry)
+                                watchRatings = historyStore.loadAllRatings()
+                            },
+                            onOpenDetail = onOpenDetail,
+                            onDismiss = {},
+                        )
+                        TabletProfilePane.COMMUNITY_ACCOUNT -> AniBoxAccountDialog(
+                            client = accountClient,
+                            store = accountStore,
+                            session = aniboxAccount,
+                            onSessionChanged = { aniboxAccount = it },
+                            onDismiss = {},
+                        )
+                        TabletProfilePane.TVBOX -> TvboxSourcesPage(onDismiss = {})
+                        TabletProfilePane.PLATFORM_SYNC -> PlatformSyncHubDialog(
+                            session = session,
+                            repository = repository,
+                            onDismiss = {},
+                        )
+                        TabletProfilePane.DANMAKU -> DanmakuHubDialog(
+                            danmakuConfig = danmakuConfig,
+                            onUpdateDanmakuConfig = { nextCfg ->
+                                danmakuConfig = nextCfg
+                                danmakuStore.save(nextCfg)
+                                danmakuSources = danmakuSourceStore.load()
+                            },
+                            onDismiss = { danmakuSources = danmakuSourceStore.load() },
+                        )
+                        TabletProfilePane.SETTINGS -> ProfileSettingsDialog(
+                            isDark = isDark,
+                            defaultShader = defaultShader,
+                            autoAnimeShaderEnabled = autoAnimeShaderEnabled,
+                            hwdecEnabled = hwdecEnabled,
+                            cacheSizeText = formatCacheSize(cacheBytes),
+                            cacheHint = cacheClearedHint,
+                            ratingSummaryText = ratingDisplayConfig.summaryText(),
+                            onToggleTheme = onToggleTheme,
+                            onOpenRatingDisplay = { showRatingDisplayDialog = true },
+                            onOpenShaderPicker = { showShaderDialog = true },
+                            onToggleAutoAnimeShader = onToggleAutoAnimeShader,
+                            onToggleHwdec = onToggleHwdec,
+                            onOpenDiagnosticsLab = { showDiagnosticsLab = true },
+                            onClearCache = {
+                                scope.launch {
+                                    val freed = withContext(Dispatchers.IO) {
+                                        val before = computeDirSizeBytes(context.cacheDir)
+                                        context.cacheDir?.listFiles()?.forEach { it.deleteRecursively() }
+                                        val after = computeDirSizeBytes(context.cacheDir)
+                                        (before - after).coerceAtLeast(0L)
+                                    }
+                                    cacheBytes = withContext(Dispatchers.IO) {
+                                        computeDirSizeBytes(context.cacheDir)
+                                    }
+                                    cacheClearedHint = "已释放 ${formatCacheSize(freed)}"
+                                }
+                            },
+                            onOpenAbout = { showAboutDialog = true },
+                            onDismiss = {},
+                        )
+                        TabletProfilePane.FEEDBACK -> FeedbackDialog(
+                            session = session,
+                            defaultShader = defaultShader,
+                            hwdecEnabled = hwdecEnabled,
+                            onTicketsChanged = { feedbackCount = it },
+                            onDismiss = {},
+                        )
+                        TabletProfilePane.SPONSOR -> SponsorDialog(onDismiss = {})
+                        TabletProfilePane.UPDATE -> CheckUpdateDialog(
+                            onResult = { updateResult = it },
+                            onDismiss = {},
+                        )
+                        TabletProfilePane.PRIVACY -> PrivacyNoticeDialog(
+                            onDismiss = {},
+                            asPage = true,
+                        )
+                    }
+                },
+            )
+        } else {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer { translationX = size.width * subPageParallax }
+                .background(pageBg)
+                .nestedScroll(headerNestedScroll),
+        ) {
+            val layout = LocalAniBoxLayout.current
+            val sidePad = layout.centeredHorizontalPadding(820)
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .navigationBarsPadding(),
+                contentPadding = PaddingValues(
+                    start = sidePad,
+                    end = sidePad,
+                    top = headerTopInset,
+                    bottom = 104.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (isSearching) {
+            item(key = "search_results") {
+                if (filteredRows.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 40.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "未找到相关设置项",
+                            fontSize = 14.sp,
+                            color = palette.text2,
+                        )
+                    }
+                } else {
+                    SettingsGroupCard {
+                        filteredRows.forEach { row ->
+                            SettingsGroupRow(
+                                icon = row.icon,
+                                iconBgColor = row.iconBgColor,
+                                title = row.title,
+                                subtitle = row.subtitle,
+                                trailingText = row.trailingText,
+                                showAlertDot = row.showAlertDot,
+                                onClick = row.onClick,
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            item(key = "link_group") {
+                SettingsGroupCard {
+                    linkGroupRows.forEach { row ->
+                        SettingsGroupRow(
+                            icon = row.icon,
+                            iconBgColor = row.iconBgColor,
+                            title = row.title,
+                            trailingText = row.trailingText,
+                            onClick = row.onClick,
+                        )
+                    }
+                }
+            }
+
+            if (hasMobileUpdate) {
+                item(key = "update_banner") {
+                    SettingsGroupCard {
+                        SettingsGroupRow(
+                            icon = Icons.Rounded.SystemUpdate,
+                            iconBgColor = Color(0xFF0090FF),
+                            title = "发现新版本",
+                            subtitle = "点击查看更新内容并获取安装包",
+                            showAlertDot = true,
+                            showChevron = false,
+                            onClick = { showUpdateDialog = true },
+                        )
+                    }
+                }
+            }
+
+            item(key = "account_group") {
+                SettingsGroupCard {
+                    ProfileAccountHeroCard(
+                        fnSession = session,
+                        onOpenFnLogin = {
+                            if (session != null) showFnAccountPage = true else onOpenLogin()
+                        },
+                        onFnLogout = onLogout,
+                    )
+                    accountGroupRows.forEach { row ->
+                        SettingsGroupRow(
+                            icon = row.icon,
+                            iconBgColor = row.iconBgColor,
+                            title = row.title,
+                            trailingText = row.trailingText,
+                            showAlertDot = row.showAlertDot,
+                            onClick = row.onClick,
+                        )
+                    }
+                }
+            }
+
+            item(key = "media_group") {
+                SettingsGroupCard {
+                    mediaGroupRows.forEach { row ->
+                        SettingsGroupRow(
+                            icon = row.icon,
+                            iconBgColor = row.iconBgColor,
+                            title = row.title,
+                            trailingText = row.trailingText,
+                            showAlertDot = row.showAlertDot,
+                            onClick = row.onClick,
+                        )
+                    }
+                }
+            }
+
+            item(key = "support_group") {
+                SettingsGroupCard {
+                    supportGroupRows.forEach { row ->
+                        SettingsGroupRow(
+                            icon = row.icon,
+                            iconBgColor = row.iconBgColor,
+                            title = row.title,
+                            trailingText = row.trailingText,
+                            showAlertDot = row.showAlertDot,
+                            onClick = row.onClick,
+                        )
+                    }
+                }
+            }
+
+            item(key = "bottom_spacer") {
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+        }
+    }
+
+            // 发现页同款悬浮折叠顶栏：展开态下方整行大搜索框，上滑收到「我的」右侧同一行仍为搜索框
+            ProfileCollapsibleHeader(
+                query = searchQuery,
+                onQueryChange = { searchQuery = it },
+                collapsed = headerCollapsed && !isSearching,
+                pageBg = pageBg,
+                modifier = Modifier.align(Alignment.TopCenter),
+            )
+        }
+        }
+
+    AnimatedVisibility(
+        visible = showFnAccountPage && session != null,
+        enter = GlasmioMotion.pushEnter(),
+        exit = GlasmioMotion.popExit(),
+    ) {
+        session?.let { activeSession ->
+            FnAccountDetailPage(
+                session = activeSession,
+                onSwitchServer = onOpenLogin,
+                onLogout = onLogout,
+                onDismiss = { showFnAccountPage = false },
+            )
+        }
+    }
+
+    AnimatedVisibility(
+        visible = showAccountDialog,
+        enter = GlasmioMotion.pushEnter(),
+        exit = GlasmioMotion.popExit(),
+    ) {
+        AniBoxAccountDialog(
+            client = accountClient,
+            store = accountStore,
+            session = aniboxAccount,
+            onSessionChanged = { aniboxAccount = it },
+            onDismiss = { showAccountDialog = false },
+        )
+    }
+
+    AnimatedVisibility(
+        visible = showHistoryDialog,
+        enter = GlasmioMotion.pushEnter(),
+        exit = GlasmioMotion.popExit(),
+    ) {
+        WatchHistoryDialog(
+            items = watchHistory,
+            loading = historyLoading,
+            session = session,
+            repository = repository,
+            ratings = watchRatings,
+            onRefresh = { reloadWatchHistory() },
+            onSaveRating = { guid, entry ->
+                historyStore.saveRating(guid, entry)
+                watchRatings = historyStore.loadAllRatings()
+            },
+            onOpenDetail = onOpenDetail,
+            onDismiss = { showHistoryDialog = false },
+        )
+    }
+
+    AnimatedVisibility(
+        visible = showPlatformDialog,
+        enter = GlasmioMotion.pushEnter(),
+        exit = GlasmioMotion.popExit(),
+    ) {
+        PlatformSyncHubDialog(
+            session = session,
+            repository = repository,
+            onDismiss = { showPlatformDialog = false },
+        )
+    }
+
+    AnimatedVisibility(
+        visible = showTvboxDialog,
+        enter = GlasmioMotion.pushEnter(),
+        exit = GlasmioMotion.popExit(),
+    ) {
+        TvboxSourcesPage(
+            onDismiss = { showTvboxDialog = false },
+        )
+    }
+
+    AnimatedVisibility(
+        visible = showDanmakuDialog,
+        enter = GlasmioMotion.pushEnter(),
+        exit = GlasmioMotion.popExit(),
+    ) {
+        DanmakuHubDialog(
+            danmakuConfig = danmakuConfig,
+            onUpdateDanmakuConfig = { nextCfg ->
+                danmakuConfig = nextCfg
+                danmakuStore.save(nextCfg)
+                danmakuSources = danmakuSourceStore.load()
+            },
+            onDismiss = {
+                danmakuSources = danmakuSourceStore.load()
+                showDanmakuDialog = false
+            },
+        )
+    }
+
+    AnimatedVisibility(
+        visible = showSettingsDialog,
+        enter = GlasmioMotion.pushEnter(),
+        exit = GlasmioMotion.popExit(),
+    ) {
+        ProfileSettingsDialog(
+            isDark = isDark,
+            defaultShader = defaultShader,
+            autoAnimeShaderEnabled = autoAnimeShaderEnabled,
+            hwdecEnabled = hwdecEnabled,
+            cacheSizeText = formatCacheSize(cacheBytes),
+            cacheHint = cacheClearedHint,
+            ratingSummaryText = ratingDisplayConfig.summaryText(),
+            onToggleTheme = onToggleTheme,
+            onOpenRatingDisplay = { showRatingDisplayDialog = true },
+            onOpenShaderPicker = { showShaderDialog = true },
+            onToggleAutoAnimeShader = onToggleAutoAnimeShader,
+            onToggleHwdec = onToggleHwdec,
+            onOpenDiagnosticsLab = { showDiagnosticsLab = true },
+            onClearCache = {
+                scope.launch {
+                    val freed = withContext(Dispatchers.IO) {
+                        val before = computeDirSizeBytes(context.cacheDir)
+                        context.cacheDir?.listFiles()?.forEach { it.deleteRecursively() }
+                        val after = computeDirSizeBytes(context.cacheDir)
+                        (before - after).coerceAtLeast(0L)
+                    }
+                    cacheBytes = withContext(Dispatchers.IO) {
+                        computeDirSizeBytes(context.cacheDir)
+                    }
+                    cacheClearedHint = "已释放 ${formatCacheSize(freed)}"
+                }
+            },
+            onOpenAbout = { showAboutDialog = true },
+            onDismiss = { showSettingsDialog = false },
+        )
+    }
+
+    AnimatedVisibility(
+        visible = showRatingDisplayDialog,
+        enter = GlasmioMotion.pushEnter(),
+        exit = GlasmioMotion.popExit(),
+    ) {
+        RatingDisplayDialog(
+            config = ratingDisplayConfig,
+            onToggleHomeBanner = { enabled ->
+                RatingDisplayPrefStore.update(context) { it.copy(showOnHomeBanner = enabled) }
+            },
+            onToggleSource = { source, enabled ->
+                RatingDisplayPrefStore.update(context) { cur ->
+                    val next = if (enabled) cur.enabledSources + source else cur.enabledSources - source
+                    cur.copy(enabledSources = next)
+                }
+            },
+            onDismiss = { showRatingDisplayDialog = false },
+        )
+    }
+
+    AnimatedVisibility(
+        visible = showDiagnosticsLab,
+        enter = GlasmioMotion.pushEnter(),
+        exit = GlasmioMotion.popExit(),
+    ) {
+        DiagnosticsLabDialog(
+            session = session,
+            defaultShader = defaultShader,
+            hwdecEnabled = hwdecEnabled,
+            onSelectShader = onSelectShader,
+            onToggleHwdec = onToggleHwdec,
+            onLaunchTestPlayer = onOpenPlayer,
+            onLaunchDirectRequest = onOpenDirectPlayer,
+            onOpenFeedback = { showFeedbackDialog = true },
+            onDismiss = { showDiagnosticsLab = false },
+        )
+    }
+
+    AnimatedVisibility(
+        visible = showShaderDialog,
+        enter = GlasmioMotion.pushEnter(),
+        exit = GlasmioMotion.popExit(),
+    ) {
+        ShaderSelectDialog(
+            selected = defaultShader,
+            onSelect = onSelectShader,
+            onDismiss = { showShaderDialog = false },
+        )
+    }
+
+    AnimatedVisibility(
+        visible = showFeedbackDialog,
+        enter = GlasmioMotion.pushEnter(),
+        exit = GlasmioMotion.popExit(),
+    ) {
+        FeedbackDialog(
+            session = session,
+            defaultShader = defaultShader,
+            hwdecEnabled = hwdecEnabled,
+            onTicketsChanged = { feedbackCount = it },
+            onDismiss = { showFeedbackDialog = false },
+        )
+    }
+
+    AnimatedVisibility(
+        visible = showSponsorDialog,
+        enter = GlasmioMotion.pushEnter(),
+        exit = GlasmioMotion.popExit(),
+    ) {
+        SponsorDialog(onDismiss = { showSponsorDialog = false })
+    }
+
+    AnimatedVisibility(
+        visible = showUpdateDialog,
+        enter = GlasmioMotion.pushEnter(),
+        exit = GlasmioMotion.popExit(),
+    ) {
+        CheckUpdateDialog(
+            onResult = { updateResult = it },
+            onDismiss = { showUpdateDialog = false },
+        )
+    }
+
+    AnimatedVisibility(
+        visible = showPrivacyDialog,
+        enter = GlasmioMotion.pushEnter(),
+        exit = GlasmioMotion.popExit(),
+    ) {
+        PrivacyNoticeDialog(
+            onDismiss = { showPrivacyDialog = false },
+            asPage = true,
+        )
+    }
+
+    AnimatedVisibility(
+        visible = showAboutDialog,
+        enter = GlasmioMotion.pushEnter(),
+        exit = GlasmioMotion.popExit(),
+    ) {
+        AboutAniBoxDialog(onDismiss = { showAboutDialog = false })
+    }
+    }
+}
